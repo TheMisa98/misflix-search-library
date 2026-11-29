@@ -451,3 +451,38 @@ El logo es texto fijo, no una dependencia nueva (pyfiglet). El banner se acomoda
 ancho: lado a lado desde 104 columnas, uno arriba del otro si no entran, y solo el
 nombre si ni el logo entra, en vez de deformar el dibujo.
 
+## 2026-11-29 — PostgreSQL para el estado de subtítulos y el registro de descargas
+
+Pedido del usuario: dejar SQLite y guardar todo lo que se baja en una base real. Ya
+tenía PostgreSQL 18 y MongoDB corriendo en contenedores (`~/labs/databases`). Se usa
+**PostgreSQL**, en una base propia `misflix`: los datos son tablas relacionadas (un
+video tiene intentos y acciones; una descarga, sus partes), que es lo que anotaba P-3.
+MongoDB no hace falta.
+
+- **Driver:** `psycopg` 3 con binario incluido (dependencia nueva). Una conexión
+  persistente por proceso, protegida con un lock; si el contenedor se reinició, se
+  reabre. Conectar por cada operación, como con SQLite, sumaría un TCP+auth a cada una
+  de las miles de consultas de una pasada.
+- **Un solo SQL para los dos motores:** `infra/sql.py` resuelve las diferencias
+  (placeholders, tipos, "insertar o reemplazar", columnas agregadas, conexión) detrás
+  del `Protocol` `Database` de `core/ports.py`. `SubtitleStore` y `DownloadStore` son
+  una sola implementación cada uno, sobre cualquiera de los dos motores: así se cumple
+  la regla DIP que pedía P-3 sin duplicar cada store. SQLite queda para los tests y
+  para quien no configure `MISFLIX_DATABASE_URL`.
+- **Tipos:** `size` es `BIGINT` (un video de 20 GB no entra en el `INTEGER` de 32 bits
+  de PostgreSQL) y `mtime` es `DOUBLE PRECISION`, que guarda el float exacto: la caché
+  de ffprobe se busca por `size` + `mtime` iguales. Las fechas siguen como texto ISO,
+  como en SQLite, para no cambiar ningún comportamiento.
+- **Migración:** `misflix db migrar` copia todas las tablas y ajusta los contadores de
+  ids. Verificado en vivo: 7.100 filas en 1,6 s, los 1.701 videos idénticos campo por
+  campo y las cachés encontradas igual. El SQLite quedó como respaldo
+  (`subs.antes-postgres-2026-11-29.db`). Ojo al comparar: `ORDER BY path` ordena
+  distinto (PostgreSQL usa la intercalación del idioma; SQLite, bytes).
+- **Registro de descargas:** cada descarga es una fila de `downloads` que se va
+  actualizando (parte, bytes, estado, error) como mucho una vez por segundo. Una falla
+  de la base nunca corta una descarga: se avisa una vez y sigue sin registrarse.
+- **Candado de la pasada:** salía de la ruta del SQLite; ahora es un parámetro
+  (`~/.local/state/misflix/subs.lock`, el mismo lugar de siempre).
+- **La contraseña** va en `~/.config/misflix/.env` (permisos 600) y nunca se muestra:
+  `Settings` no la incluye en su `repr` y la url se enseña como `usuario:***@`.
+

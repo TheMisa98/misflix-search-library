@@ -1,11 +1,14 @@
-"""Estado persistente del gestor de subtitulos, en SQLite.
+"""Estado persistente del gestor de subtitulos, en PostgreSQL o SQLite.
 
-SQLite y no un JSON porque el proceso en segundo plano y los comandos
+Una base y no un JSON porque el proceso en segundo plano y los comandos
 manuales (`misflix subs status`, `misflix subs run --path ...`) pueden
-escribir a la vez: SQLite serializa esas escrituras (modo WAL + timeout)
-donde un JSON reescrito entero perderia una de las dos, o quedaria
-corrupto si se corta a mitad de escritura. Viene con Python, asi que no es
-una dependencia nueva (ver `docs/DECISIONS.md`).
+escribir a la vez, y un JSON reescrito entero perderia una de las dos
+escrituras, o quedaria corrupto si se corta a mitad. Con
+`MISFLIX_DATABASE_URL` configurada vive en PostgreSQL (la base `misflix`
+del contenedor `lab-postgres`); sin ella, en el SQLite de siempre
+(`subs.db`), que es lo que usan los tests. El SQL es el mismo: lo que
+cambia entre los dos motores lo resuelve `infra/sql.py` (ver
+`docs/DECISIONS.md`).
 
 Guarda:
 
@@ -23,9 +26,7 @@ Guarda:
 from __future__ import annotations
 
 import json
-import sqlite3
-from collections.abc import Iterator, Sequence
-from contextlib import contextmanager
+from collections.abc import Sequence
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -33,17 +34,29 @@ from pathlib import Path
 from misflix.core.models import SubtitleCandidate
 from misflix.core.subtitles.media import MediaInfo, StreamInfo
 from misflix.infra.spanish_detection import SpanishDetection
+from misflix.infra.sql import (
+    Database,
+    SqliteDatabase,
+    as_float,
+    as_int,
+    as_optional_text,
+    as_text,
+    create_schema,
+    upsert_sql,
+)
 
+# Los tipos `{bigint}`, `{real}` e `{id}` los resuelve `create_schema` segun el motor:
+# un video de 20 GB no entra en el INTEGER de 32 bits de PostgreSQL.
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS videos (
     path TEXT PRIMARY KEY,
-    size INTEGER NOT NULL,
-    mtime REAL NOT NULL,
+    size {bigint} NOT NULL,
+    mtime {real} NOT NULL,
     status TEXT NOT NULL,
     detail TEXT NOT NULL DEFAULT '',
     subtitle_path TEXT,
     reference TEXT,
-    score REAL,
+    score {real},
     updated_at TEXT NOT NULL,
     retry_after TEXT,
     sidecars TEXT NOT NULL DEFAULT '',
@@ -52,16 +65,16 @@ CREATE TABLE IF NOT EXISTS videos (
 );
 CREATE TABLE IF NOT EXISTS detections (
     path TEXT PRIMARY KEY,
-    size INTEGER NOT NULL,
-    mtime REAL NOT NULL,
+    size {bigint} NOT NULL,
+    mtime {real} NOT NULL,
     tools TEXT NOT NULL,
     audio_languages TEXT NOT NULL,
     burned_language TEXT
 );
 CREATE TABLE IF NOT EXISTS probes (
     path TEXT PRIMARY KEY,
-    size INTEGER NOT NULL,
-    mtime REAL NOT NULL,
+    size {bigint} NOT NULL,
+    mtime {real} NOT NULL,
     info TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS attempts (
@@ -69,7 +82,7 @@ CREATE TABLE IF NOT EXISTS attempts (
     source TEXT NOT NULL,
     candidate_id TEXT NOT NULL,
     verdict TEXT NOT NULL,
-    score REAL,
+    score {real},
     tried_at TEXT NOT NULL,
     verifier INTEGER NOT NULL DEFAULT 1,
     PRIMARY KEY (video_path, source, candidate_id)
@@ -82,7 +95,7 @@ CREATE TABLE IF NOT EXISTS searches (
     PRIMARY KEY (source, query)
 );
 CREATE TABLE IF NOT EXISTS actions (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    id {id},
     at TEXT NOT NULL,
     video_path TEXT NOT NULL,
     action TEXT NOT NULL,
@@ -157,23 +170,22 @@ class ActionRecord:
 
 
 class SubtitleStore:
-    """Acceso a la base SQLite de estado de subtitulos."""
+    """Acceso a la base de estado de subtitulos (PostgreSQL o SQLite).
 
-    def __init__(self, path: Path):
-        """Abre (o crea) la base en `path`.
+    Attributes:
+        database: Base donde vive el estado.
+    """
+
+    def __init__(self, database: Database | Path):
+        """Abre (o crea) las tablas en `database`.
 
         Args:
-            path: Archivo SQLite.
+            database: Base a usar, o la ruta de un archivo SQLite (lo que
+                usaban todos los llamadores antes de que existiera
+                PostgreSQL, y siguen usando los tests).
         """
-        path.parent.mkdir(parents=True, exist_ok=True)
-        self.path = path
-        with self._connect() as conn:
-            conn.executescript(_SCHEMA)
-            # bases creadas antes de existir estas columnas
-            for table, column, definition in _ADDED_COLUMNS:
-                columns = {row[1] for row in conn.execute(f"PRAGMA table_info({table})")}
-                if column not in columns:
-                    conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
+        self.database: Database = SqliteDatabase(database) if isinstance(database, Path) else database
+        create_schema(self.database, _SCHEMA, _ADDED_COLUMNS)
 
     def get_probe(self, path: Path, size: int, mtime: float) -> MediaInfo | None:
         """Salida de ffprobe cacheada de `path`, si el archivo no cambio desde entonces.
@@ -186,13 +198,13 @@ class SubtitleStore:
         Returns:
             Los datos cacheados, o None si no hay o estan desactualizados.
         """
-        with self._connect() as conn:
+        with self.database.transaction() as conn:
             row = conn.execute(
                 "SELECT info FROM probes WHERE path = ? AND size = ? AND mtime = ?", (str(path), size, mtime)
             ).fetchone()
         if row is None:
             return None
-        data = json.loads(row[0])
+        data = json.loads(as_text(row[0]))
         return MediaInfo(
             duration=data["duration"],
             streams=tuple(StreamInfo(**stream) for stream in data["streams"]),
@@ -208,9 +220,9 @@ class SubtitleStore:
             mtime: mtime actual.
             info: Datos a guardar.
         """
-        with self._connect() as conn:
+        with self.database.transaction() as conn:
             conn.execute(
-                "INSERT OR REPLACE INTO probes (path, size, mtime, info) VALUES (?, ?, ?, ?)",
+                upsert_sql(self.database, "probes", ("path", "size", "mtime", "info"), ("path",)),
                 (str(path), size, mtime, json.dumps(asdict(info))),
             )
 
@@ -225,7 +237,7 @@ class SubtitleStore:
         Returns:
             La deteccion cacheada, o None.
         """
-        with self._connect() as conn:
+        with self.database.transaction() as conn:
             row = conn.execute(
                 "SELECT tools, audio_languages, burned_language FROM detections"
                 " WHERE path = ? AND size = ? AND mtime = ?",
@@ -234,9 +246,9 @@ class SubtitleStore:
         if row is None:
             return None
         return SpanishDetection(
-            audio_languages={int(index): language for index, language in json.loads(row[1]).items()},
-            burned_language=row[2],
-            tools=frozenset(filter(None, row[0].split(","))),
+            audio_languages={int(index): language for index, language in json.loads(as_text(row[1])).items()},
+            burned_language=as_optional_text(row[2]),
+            tools=frozenset(filter(None, as_text(row[0]).split(","))),
         )
 
     def put_detection(self, path: Path, size: int, mtime: float, detection: SpanishDetection) -> None:
@@ -248,9 +260,14 @@ class SubtitleStore:
             mtime: mtime actual.
             detection: Resultado a guardar.
         """
-        with self._connect() as conn:
+        with self.database.transaction() as conn:
             conn.execute(
-                "INSERT OR REPLACE INTO detections VALUES (?, ?, ?, ?, ?, ?)",
+                upsert_sql(
+                    self.database,
+                    "detections",
+                    ("path", "size", "mtime", "tools", "audio_languages", "burned_language"),
+                    ("path",),
+                ),
                 (
                     str(path),
                     size,
@@ -270,9 +287,9 @@ class SubtitleStore:
         Returns:
             El registro, o None si nunca se evaluo.
         """
-        with self._connect() as conn:
+        with self.database.transaction() as conn:
             row = conn.execute(f"SELECT {_VIDEO_COLUMNS} FROM videos WHERE path = ?", (str(path),)).fetchone()
-        return VideoRecord(*row) if row else None
+        return _video(row) if row else None
 
     def put_video(self, record: VideoRecord) -> None:
         """Guarda (o reemplaza) el estado de un video, sellando `updated_at`.
@@ -281,11 +298,8 @@ class SubtitleStore:
             record: Estado a guardar.
         """
         values = asdict(record) | {"updated_at": _now()}
-        with self._connect() as conn:
-            conn.execute(
-                f"INSERT OR REPLACE INTO videos ({_VIDEO_COLUMNS}) VALUES ({', '.join('?' * len(values))})",
-                tuple(values.values()),
-            )
+        with self.database.transaction() as conn:
+            conn.execute(upsert_sql(self.database, "videos", tuple(values), ("path",)), tuple(values.values()))
 
     def videos(self, statuses: Sequence[str] | None = None, path_prefix: str | None = None) -> list[VideoRecord]:
         """Lista estados guardados, opcionalmente filtrados.
@@ -305,8 +319,8 @@ class SubtitleStore:
         if path_prefix:
             query += " AND path LIKE ? ESCAPE '\\'"
             params.append(_like_prefix(path_prefix))
-        with self._connect() as conn:
-            return [VideoRecord(*row) for row in conn.execute(query + " ORDER BY path", params)]
+        with self.database.transaction() as conn:
+            return [_video(row) for row in conn.execute(query + " ORDER BY path", params)]
 
     def summary(self) -> dict[str, int]:
         """Cantidad de videos por estado.
@@ -314,8 +328,9 @@ class SubtitleStore:
         Returns:
             Estado -> cantidad.
         """
-        with self._connect() as conn:
-            return dict(conn.execute("SELECT status, COUNT(*) FROM videos GROUP BY status ORDER BY status"))
+        with self.database.transaction() as conn:
+            rows = conn.execute("SELECT status, COUNT(*) FROM videos GROUP BY status ORDER BY status")
+            return {as_text(status): as_int(count) for status, count in rows}
 
     def was_tried(self, video_path: Path, source: str, candidate_id: str, verifier: int) -> bool:
         """Indica si ese candidato ya se probo para ese video con la verificacion actual.
@@ -330,7 +345,7 @@ class SubtitleStore:
         Returns:
             True si ya hay un intento registrado con esa version o una posterior.
         """
-        with self._connect() as conn:
+        with self.database.transaction() as conn:
             row = conn.execute(
                 # "sin_srt_utilizable" lo registraban versiones anteriores: no cuenta como probado
                 "SELECT 1 FROM attempts WHERE video_path = ? AND source = ? AND candidate_id = ?"
@@ -352,10 +367,14 @@ class SubtitleStore:
             score: Puntaje de la verificacion, si la hubo.
             verifier: Version de la verificacion usada.
         """
-        with self._connect() as conn:
+        with self.database.transaction() as conn:
             conn.execute(
-                "INSERT OR REPLACE INTO attempts"
-                " (video_path, source, candidate_id, verdict, score, tried_at, verifier) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                upsert_sql(
+                    self.database,
+                    "attempts",
+                    ("video_path", "source", "candidate_id", "verdict", "score", "tried_at", "verifier"),
+                    ("video_path", "source", "candidate_id"),
+                ),
                 (str(video_path), source, candidate_id, verdict, score, _now(), verifier),
             )
 
@@ -370,13 +389,13 @@ class SubtitleStore:
         Returns:
             Los candidatos, o None si no hay cache vigente.
         """
-        with self._connect() as conn:
+        with self.database.transaction() as conn:
             row = conn.execute(
                 "SELECT results, fetched_at FROM searches WHERE source = ? AND query = ?", (source, query)
             ).fetchone()
-        if row is None or datetime.fromisoformat(row[1]) < datetime.now(UTC) - max_age:
+        if row is None or datetime.fromisoformat(as_text(row[1])) < datetime.now(UTC) - max_age:
             return None
-        return [SubtitleCandidate(**item) for item in json.loads(row[0])]
+        return [SubtitleCandidate(**item) for item in json.loads(as_text(row[0]))]
 
     def put_search(self, source: str, query: str, results: Sequence[SubtitleCandidate]) -> None:
         """Cachea los resultados de una busqueda.
@@ -386,9 +405,11 @@ class SubtitleStore:
             query: Texto buscado.
             results: Candidatos devueltos.
         """
-        with self._connect() as conn:
+        with self.database.transaction() as conn:
             conn.execute(
-                "INSERT OR REPLACE INTO searches VALUES (?, ?, ?, ?)",
+                upsert_sql(
+                    self.database, "searches", ("source", "query", "results", "fetched_at"), ("source", "query")
+                ),
                 (source, query, json.dumps([asdict(result) for result in results]), _now()),
             )
 
@@ -404,7 +425,7 @@ class SubtitleStore:
             backup: Donde quedo la copia de respaldo.
             detail: Explicacion.
         """
-        with self._connect() as conn:
+        with self.database.transaction() as conn:
             conn.execute(
                 "INSERT INTO actions (at, video_path, action, file, backup, detail) VALUES (?, ?, ?, ?, ?, ?)",
                 (_now(), str(video_path), action, str(file) if file else None, str(backup) if backup else None, detail),
@@ -419,11 +440,11 @@ class SubtitleStore:
         Returns:
             Los cambios.
         """
-        with self._connect() as conn:
+        with self.database.transaction() as conn:
             rows = conn.execute(
                 "SELECT at, video_path, action, file, backup, detail FROM actions ORDER BY id DESC LIMIT ?", (limit,)
             ).fetchall()
-        return [ActionRecord(*row) for row in rows]
+        return [_action(row) for row in rows]
 
     def backups(self, video_path: Path) -> list[ActionRecord]:
         """Archivos de `video_path` que se mandaron al respaldo, del mas nuevo al mas viejo.
@@ -434,23 +455,13 @@ class SubtitleStore:
         Returns:
             Las acciones "respaldado" de ese video.
         """
-        with self._connect() as conn:
+        with self.database.transaction() as conn:
             rows = conn.execute(
                 "SELECT at, video_path, action, file, backup, detail FROM actions"
                 " WHERE video_path = ? AND action = 'respaldado' ORDER BY id DESC",
                 (str(video_path),),
             ).fetchall()
-        return [ActionRecord(*row) for row in rows]
-
-    @contextmanager
-    def _connect(self) -> Iterator[sqlite3.Connection]:
-        conn = sqlite3.connect(self.path, timeout=30)
-        try:
-            conn.execute("PRAGMA journal_mode=WAL")
-            with conn:
-                yield conn
-        finally:
-            conn.close()
+        return [_action(row) for row in rows]
 
 
 _VIDEO_COLUMNS = (
@@ -463,6 +474,51 @@ _ADDED_COLUMNS = (
     ("videos", "verifier", "INTEGER NOT NULL DEFAULT 1"),
     ("attempts", "verifier", "INTEGER NOT NULL DEFAULT 1"),
 )
+
+
+def _video(row: Sequence[object]) -> VideoRecord:
+    """Arma un `VideoRecord` con una fila de `_VIDEO_COLUMNS`, con sus tipos reales.
+
+    Args:
+        row: Fila leida de `videos`, en el orden de `_VIDEO_COLUMNS`.
+
+    Returns:
+        El registro.
+    """
+    return VideoRecord(
+        path=as_text(row[0]),
+        size=as_int(row[1]),
+        mtime=as_float(row[2]),
+        status=as_text(row[3]),
+        detail=as_text(row[4]),
+        subtitle_path=as_optional_text(row[5]),
+        reference=as_optional_text(row[6]),
+        score=None if row[7] is None else as_float(row[7]),
+        updated_at=as_text(row[8]),
+        retry_after=as_optional_text(row[9]),
+        sidecars=as_text(row[10]),
+        detected=as_text(row[11]),
+        verifier=as_int(row[12]),
+    )
+
+
+def _action(row: Sequence[object]) -> ActionRecord:
+    """Arma un `ActionRecord` con una fila `at, video_path, action, file, backup, detail`.
+
+    Args:
+        row: Fila leida de `actions`.
+
+    Returns:
+        El registro.
+    """
+    return ActionRecord(
+        at=as_text(row[0]),
+        video_path=as_text(row[1]),
+        action=as_text(row[2]),
+        file=as_optional_text(row[3]),
+        backup=as_optional_text(row[4]),
+        detail=as_text(row[5]),
+    )
 
 
 def _now() -> str:

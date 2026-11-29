@@ -6,6 +6,8 @@ from pathlib import Path
 
 from misflix.core.models import DownloadOption, Media, MediaKind
 from misflix.core.ports import Downloader, ProgressCallback
+from misflix.core.services.download_tracking import DownloadTracker as DownloadTracker
+from misflix.core.services.download_tracking import TrackedDownload as TrackedDownload
 from misflix.infra.antupload import AntuploadResolveError as AntuploadResolveError
 from misflix.infra.antupload import download as download_from_antupload
 from misflix.infra.antupload import is_antupload_url
@@ -22,6 +24,7 @@ from misflix.infra.mediafire import MediaFireResolveError as MediaFireResolveErr
 from misflix.infra.mediafire import is_mediafire_url as is_mediafire_url
 from misflix.infra.mediafire import resolve_direct_url
 from misflix.infra.net_errors import describe_link_error as describe_link_error
+from misflix.infra.sql import open_database as open_database
 from misflix.infra.zpaste import is_zpaste_url as is_zpaste_url
 from misflix.infra.zpaste import parse_paste_links
 

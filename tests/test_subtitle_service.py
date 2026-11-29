@@ -670,7 +670,7 @@ def test_a_run_does_nothing_while_another_one_holds_the_lock(lib):
 
     service = lib.service()
 
-    with exclusive_lock(service.store.path.with_name("subs.lock")):
+    with exclusive_lock(service.lock_path):
         summary = lib.run(service)
 
     assert summary.busy

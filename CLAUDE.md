@@ -113,7 +113,8 @@ uv run pytest tests/test_download_service.py::test_download_creates_dest_dir_and
 uv run ruff check .                  # lint (estilo + orden de imports + docstrings estilo Google en misflix/)
 uv run ruff format .                 # auto-formato
 uv run mypy                          # chequeo de tipos de misflix/ (scoped vía [tool.mypy] files, tests/ excluido)
-misflix subs status                  # subtítulos en español: estado guardado (SQLite en ~/.local/state/misflix)
+misflix subs status                  # subtítulos en español: estado guardado (PostgreSQL, o SQLite sin MISFLIX_DATABASE_URL)
+misflix db                           # qué base se usa y cuántas filas tiene; `misflix db migrar` pasa SQLite a PostgreSQL
 misflix subs run "<ruta>"            # una pasada manual sobre una serie/temporada/película
 ```
 

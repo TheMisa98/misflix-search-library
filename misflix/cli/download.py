@@ -2,6 +2,8 @@ import re
 import time
 from collections.abc import Callable
 from collections.abc import Set as AbstractSet
+from dataclasses import replace
+from functools import lru_cache
 from pathlib import Path
 
 import typer
@@ -14,12 +16,15 @@ from misflix.core.ports import ProgressCallback, SeriesProvider, SourceProvider
 from misflix.core.services.download_service import (
     LINK_ERRORS,
     DownloadService,
+    DownloadTracker,
     ExtractionError,
     ProgressFactory,
+    TrackedDownload,
     describe_link_error,
     group_episodes_by_season,
     is_mediafire_url,
     is_zpaste_url,
+    open_database,
     parse_episode_code,
     sanitize_filename,
     season_folder_name,
@@ -32,7 +37,12 @@ from misflix.ui.labels import kind_label
 app = typer.Typer(help="Descargar un resultado ya encontrado, por su repo y su id.")
 
 
-def run_with_retry[T](action: Callable[[], T], description: str, progress: Progress | None = None) -> T | None:
+def run_with_retry[T](
+    action: Callable[[], T],
+    description: str,
+    progress: Progress | None = None,
+    on_error: Callable[[str], None] | None = None,
+) -> T | None:
     """Ejecuta `action` y, si falla con un link caido, pregunta si reintentar.
 
     `action` es tipicamente una descarga que puede fallar con uno de
@@ -55,6 +65,8 @@ def run_with_retry[T](action: Callable[[], T], description: str, progress: Progr
             terminal con el prompt si se lo deja andando. Cuando `action`
             arma su propia barra, no hace falta pasarlo aca — el `with` ya
             se cierra solo al propagarse la excepcion, antes de llegar aca.
+        on_error: Se llama con el motivo legible de cada falla (ej. para
+            anotarla en el registro de descargas, ver `TrackedDownload.note`).
 
     Returns:
         El resultado de `action`, o None si el usuario decide no reintentar
@@ -66,8 +78,11 @@ def run_with_retry[T](action: Callable[[], T], description: str, progress: Progr
         except LINK_ERRORS as exc:
             if progress is not None:
                 progress.stop()
+            reason = describe_link_error(exc)
+            if on_error is not None:
+                on_error(reason)
             prompts.console.print(
-                f"[error]No se pudo descargar {escape(description)}: {escape(describe_link_error(exc))}.[/error]\n"
+                f"[error]No se pudo descargar {escape(description)}: {escape(reason)}.[/error]\n"
                 "[pista]Si reintentas, sigue desde donde quedó: lo que ya terminó no se vuelve a bajar.[/pista]"
             )
             retry = prompts.confirm("¿Reintentar la descarga?", default=True)
@@ -75,6 +90,23 @@ def run_with_retry[T](action: Callable[[], T], description: str, progress: Progr
                 progress.start()
             if not retry:
                 return None
+
+
+@lru_cache(maxsize=1)
+def download_tracker() -> DownloadTracker:
+    """Rastreador de descargas de este proceso (ver `core/services/download_tracking.py`).
+
+    Returns:
+        El rastreador sobre la base configurada (PostgreSQL o el SQLite de
+        siempre). Si la base no responde, uno que no registra nada.
+    """
+    settings = get_settings()
+    database = open_database(settings.database_url, settings.state_dir)
+    return DownloadTracker.open(database, origin="cli", warn=_warn_tracking)
+
+
+def _warn_tracking(message: str) -> None:
+    prompts.console.print(f"[pista]{escape(message)}[/pista]")
 
 
 def progress_callback(progress: Progress, description: str, waiting: str | None = None) -> ProgressCallback:
@@ -305,29 +337,35 @@ def download_and_extract_episode(
         usuario declino reintentar) o no se encontro un video reconocible.
     """
     completed: dict[int, Path] = {}
+    with download_tracker().begin(replace(media, title=stem), "", urls, dest_dir) as job:
 
-    def try_download_parts() -> list[Path]:
-        with prompts.progress_bar() as progress:
-            return service.download_parts(
-                media,
-                urls,
-                dest_dir,
-                folder_name=stem,
-                progress_factory=part_progress_factory(progress),
-                completed=completed,
-            )
+        def try_download_parts() -> list[Path]:
+            with prompts.progress_bar() as progress:
+                return service.download_parts(
+                    media,
+                    urls,
+                    dest_dir,
+                    folder_name=stem,
+                    progress_factory=job.wrap_factory(part_progress_factory(progress)),
+                    completed=completed,
+                )
 
-    result = run_with_retry(try_download_parts, description=stem)
-    if result is None:
-        prompts.console.print(f"[aviso]{escape(stem)}: se salta.[/aviso]")
-        return None
+        result = run_with_retry(try_download_parts, description=stem, on_error=job.note)
+        if result is None:
+            job.gave_up()
+            prompts.console.print(f"[aviso]{escape(stem)}: se salta.[/aviso]")
+            return None
 
-    with prompts.console.status("[info]Descomprimiendo…[/info]"):
-        final_path = extract_and_flatten(service, stem, dest_dir)
+        job.extracting()
+        with prompts.console.status("[info]Descomprimiendo…[/info]"):
+            final_path = extract_and_flatten(service, stem, dest_dir)
 
-    if final_path:
-        prompts.console.print(f"[exito]✔ Listo:[/exito] {escape(str(final_path))}")
-    return final_path
+        if final_path:
+            job.complete(final_path)
+            prompts.console.print(f"[exito]✔ Listo:[/exito] {escape(str(final_path))}")
+        else:
+            job.failed("no se pudo descomprimir o no apareció un video reconocible")
+        return final_path
 
 
 def run_download_flow(provider: SourceProvider, media: Media) -> None:
@@ -400,58 +438,73 @@ def _run_download_flow(provider: SourceProvider, media: Media) -> None:
             folder_name = service.resolve_folder_name(media)
 
         completed: dict[int, Path] = {}
+        with download_tracker().begin(media, option.label, urls, dest_dir / folder_name) as job:
 
-        def try_download_parts() -> list[Path]:
-            with prompts.progress_bar() as progress:
-                return service.download_parts(
-                    media,
-                    urls,
-                    dest_dir,
-                    folder_name=folder_name,
-                    progress_factory=part_progress_factory(progress),
-                    completed=completed,
-                )
+            def try_download_parts() -> list[Path]:
+                with prompts.progress_bar() as progress:
+                    return service.download_parts(
+                        media,
+                        urls,
+                        dest_dir,
+                        folder_name=folder_name,
+                        progress_factory=job.wrap_factory(part_progress_factory(progress)),
+                        completed=completed,
+                    )
 
-        saved_paths = run_with_retry(try_download_parts, description=media.title)
-        if saved_paths is None:
-            return
+            saved_paths = run_with_retry(try_download_parts, description=media.title, on_error=job.note)
+            if saved_paths is None:
+                job.gave_up()
+                return
 
-        parts = f"{len(saved_paths)} partes" if len(saved_paths) > 1 else "1 archivo"
-        prompts.console.print(f"[pista]Descarga completa ({parts}) en {escape(str(dest_dir / folder_name))}[/pista]")
-
-        with prompts.console.status("[info]Descomprimiendo…[/info]"):
-            extraction_error: ExtractionError | None
-            try:
-                video_path = service.extract_and_organize(folder_name, dest_dir)
-            except ExtractionError as exc:
-                video_path = None
-                extraction_error = exc
-            else:
-                extraction_error = None
-
-        if extraction_error:
+            parts = f"{len(saved_paths)} partes" if len(saved_paths) > 1 else "1 archivo"
             prompts.console.print(
-                f"[error]No se pudo descomprimir solo ({extraction_error}).[/error]\n"
-                f'[pista]Puedes hacerlo a mano: cd "{escape(str(dest_dir / folder_name))}" && '
-                f"unrar x -pzonaleros *.rar[/pista]"
+                f"[pista]Descarga completa ({parts}) en {escape(str(dest_dir / folder_name))}[/pista]"
             )
-        elif video_path:
-            prompts.console.print(f"[exito]✔ Listo:[/exito] {escape(str(video_path))}")
-        return
+
+            job.extracting()
+            with prompts.console.status("[info]Descomprimiendo…[/info]"):
+                extraction_error: ExtractionError | None
+                try:
+                    video_path = service.extract_and_organize(folder_name, dest_dir)
+                except ExtractionError as exc:
+                    video_path = None
+                    extraction_error = exc
+                else:
+                    extraction_error = None
+
+            if extraction_error:
+                job.failed(f"no se pudo descomprimir: {extraction_error}")
+                prompts.console.print(
+                    f"[error]No se pudo descomprimir solo ({escape(str(extraction_error))}).[/error]\n"
+                    f'[pista]Puedes hacerlo a mano: cd "{escape(str(dest_dir / folder_name))}" && '
+                    f"unrar x -pzonaleros *.rar[/pista]"
+                )
+            elif video_path:
+                job.complete(video_path)
+                prompts.console.print(f"[exito]✔ Listo:[/exito] {escape(str(video_path))}")
+            else:
+                job.failed("no apareció un video reconocible en lo descargado")
+                prompts.console.print("[aviso]No apareció un video reconocible en lo descargado.[/aviso]")
+            return
 
     if media.kind == MediaKind.BOOK:
         prompts.console.print(f"[pista]Descargando en {escape(str(dest_dir))}[/pista]")
     elif not prompts.confirm_download(media, option, dest_dir):
         return
 
-    def try_download() -> Path | None:
-        with prompts.progress_bar() as progress:
-            on_progress = progress_callback(progress, media.title)
-            return service.download(media, option, dest_dir, on_progress=on_progress)
+    with download_tracker().begin(media, option.label, [option.url], dest_dir) as job:
 
-    dest_path = run_with_retry(try_download, description=media.title)
-    if dest_path:
-        prompts.console.print(f"[exito]✔ Guardado en[/exito] {escape(str(dest_path))}")
+        def try_download() -> Path | None:
+            with prompts.progress_bar() as progress:
+                on_progress = job.wrap_callback(progress_callback(progress, media.title))
+                return service.download(media, option, dest_dir, on_progress=on_progress)
+
+        dest_path = run_with_retry(try_download, description=media.title, on_error=job.note)
+        if dest_path:
+            job.complete(dest_path)
+            prompts.console.print(f"[exito]✔ Guardado en[/exito] {escape(str(dest_path))}")
+        else:
+            job.gave_up()
 
 
 def _download_series(provider: SourceProvider, series: Media, fetch_bytes: FetchBytes | None) -> None:
@@ -606,20 +659,29 @@ def _download_season_packs_batch_body(provider: SeriesProvider, series: Media, s
                 prompts.console.print(f"[pista]Temporada {season_number}: ya descargada, se salta.[/pista]")
                 continue
 
-            def try_download_season(
-                _option: DownloadOption = option, _season_media: Media = season_media, _folder_name: str = folder_name
-            ) -> Path | None:
-                with prompts.progress_bar() as progress:
-                    on_progress = progress_callback(progress, _folder_name)
-                    return service.download(
-                        _season_media, _option, series_dir, filename_stem=_folder_name, on_progress=on_progress
-                    )
+            with download_tracker().begin(season_media, option.label, [option.url], series_dir) as job:
 
-            dest_path = run_with_retry(try_download_season, description=f"la temporada {season_number}")
-            if dest_path is None:
-                prompts.console.print(f"[aviso]Temporada {season_number}: se salta.[/aviso]")
-                continue
-            prompts.console.print(f"[exito]✔ Guardado en[/exito] {escape(str(dest_path))}")
+                def try_download_season(
+                    _option: DownloadOption = option,
+                    _season_media: Media = season_media,
+                    _folder_name: str = folder_name,
+                    _job: TrackedDownload = job,
+                ) -> Path | None:
+                    with prompts.progress_bar() as progress:
+                        on_progress = _job.wrap_callback(progress_callback(progress, _folder_name))
+                        return service.download(
+                            _season_media, _option, series_dir, filename_stem=_folder_name, on_progress=on_progress
+                        )
+
+                dest_path = run_with_retry(
+                    try_download_season, description=f"la temporada {season_number}", on_error=job.note
+                )
+                if dest_path is None:
+                    job.gave_up()
+                    prompts.console.print(f"[aviso]Temporada {season_number}: se salta.[/aviso]")
+                    continue
+                job.complete(dest_path)
+                prompts.console.print(f"[exito]✔ Guardado en[/exito] {escape(str(dest_path))}")
             continue
 
         urls = _try_resolve_without_browser(provider, option)
@@ -647,31 +709,43 @@ def _download_season_packs_batch_body(provider: SeriesProvider, series: Media, s
                     prompts.console.print(f"[pista]{escape(stem)}: ya descargado, se salta.[/pista]")
                     continue
 
-                def try_download_episode_part(
-                    _url: str = url,
-                    _url_index: int = url_index,
-                    _stem: str = stem,
-                    _season_media: Media = season_media,
-                    _season_dir: Path = season_dir,
-                    _urls: list[str] = urls,
-                ) -> list[Path]:
-                    on_progress = progress_callback(progress, f"Episodio {_url_index}/{len(_urls)}")
-                    return service.download_parts(
-                        _season_media,
-                        [_url],
-                        _season_dir,
-                        folder_name=_stem,
-                        progress_factory=_fixed_progress_factory(on_progress),
+                with download_tracker().begin(
+                    replace(season_media, title=stem), option.label, [url], season_dir
+                ) as job:
+
+                    def try_download_episode_part(
+                        _url: str = url,
+                        _url_index: int = url_index,
+                        _stem: str = stem,
+                        _season_media: Media = season_media,
+                        _season_dir: Path = season_dir,
+                        _urls: list[str] = urls,
+                        _job: TrackedDownload = job,
+                    ) -> list[Path]:
+                        on_progress = progress_callback(progress, f"Episodio {_url_index}/{len(_urls)}")
+                        return service.download_parts(
+                            _season_media,
+                            [_url],
+                            _season_dir,
+                            folder_name=_stem,
+                            progress_factory=_job.wrap_factory(_fixed_progress_factory(on_progress)),
+                        )
+
+                    result = run_with_retry(
+                        try_download_episode_part, description=stem, progress=progress, on_error=job.note
                     )
+                    if result is None:
+                        job.gave_up()
+                        prompts.console.print(f"[aviso]{escape(stem)}: se salta.[/aviso]")
+                        continue
 
-                result = run_with_retry(try_download_episode_part, description=stem, progress=progress)
-                if result is None:
-                    prompts.console.print(f"[aviso]{escape(stem)}: se salta.[/aviso]")
-                    continue
-
-                final_path = extract_and_flatten(service, stem, season_dir)
-                if final_path:
-                    prompts.console.print(f"[exito]✔ Listo:[/exito] {escape(str(final_path))}")
+                    job.extracting()
+                    final_path = extract_and_flatten(service, stem, season_dir)
+                    if final_path:
+                        job.complete(final_path)
+                        prompts.console.print(f"[exito]✔ Listo:[/exito] {escape(str(final_path))}")
+                    else:
+                        job.failed("no se pudo descomprimir o no apareció un video reconocible")
 
 
 def _download_episodes_batch(
@@ -758,24 +832,28 @@ def _download_episodes_batch_body(
         season_dir = service.resolve_season_dir(series.title, episode.title, settings.series_dir)
 
         if not option.opens_externally:
+            with download_tracker().begin(replace(episode, title=stem), option.label, [option.url], season_dir) as job:
 
-            def try_download(
-                _option: DownloadOption = option,
-                _episode: Media = episode,
-                _season_dir: Path = season_dir,
-                _stem: str = stem,
-            ) -> Path | None:
-                with prompts.progress_bar() as progress:
-                    on_progress = progress_callback(progress, _stem)
-                    return service.download(
-                        _episode, _option, _season_dir, filename_stem=_stem, on_progress=on_progress
-                    )
+                def try_download(
+                    _option: DownloadOption = option,
+                    _episode: Media = episode,
+                    _season_dir: Path = season_dir,
+                    _stem: str = stem,
+                    _job: TrackedDownload = job,
+                ) -> Path | None:
+                    with prompts.progress_bar() as progress:
+                        on_progress = _job.wrap_callback(progress_callback(progress, _stem))
+                        return service.download(
+                            _episode, _option, _season_dir, filename_stem=_stem, on_progress=on_progress
+                        )
 
-            dest_path = run_with_retry(try_download, description=episode.title)
-            if dest_path is None:
-                prompts.console.print(f"[aviso]{escape(episode.title)}: se salta.[/aviso]")
-                continue
-            prompts.console.print(f"[exito]✔ Guardado en[/exito] {escape(str(dest_path))}")
+                dest_path = run_with_retry(try_download, description=episode.title, on_error=job.note)
+                if dest_path is None:
+                    job.gave_up()
+                    prompts.console.print(f"[aviso]{escape(episode.title)}: se salta.[/aviso]")
+                    continue
+                job.complete(dest_path)
+                prompts.console.print(f"[exito]✔ Guardado en[/exito] {escape(str(dest_path))}")
             continue
 
         urls = _try_resolve_without_browser(provider, option)

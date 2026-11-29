@@ -1,9 +1,11 @@
 from pathlib import Path
 
 import typer
+from rich.markup import escape
 from rich.table import Table
 
 from misflix.config.settings import get_settings, user_config_file
+from misflix.core.services.download_service import open_database
 from misflix.ui import prompts
 
 app = typer.Typer(help="Ver la configuración: carpetas de descarga y archivos de configuración.")
@@ -47,6 +49,10 @@ def show() -> None:
         exists = "[exito]sí[/exito]" if path.is_dir() else "[error]no[/error]"
         table.add_row(label, str(path), variable, exists)
     prompts.console.print(table)
+
+    database = open_database(settings.database_url, settings.state_dir)
+    engine = "PostgreSQL" if database.dialect == "postgres" else "SQLite"
+    prompts.console.print(f"[pista]Base de datos:[/pista] {engine} · {escape(database.description)}")
 
     if settings.config_files:
         read = ", ".join(str(path) for path in settings.config_files)

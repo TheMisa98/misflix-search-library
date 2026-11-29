@@ -3,6 +3,7 @@ from pathlib import Path
 import typer
 from rich.markup import escape
 
+from misflix.cli import download as cli_download
 from misflix.cli.download import ExtractionError, download_and_extract_episode, part_progress_factory, run_with_retry
 from misflix.config.settings import get_settings
 from misflix.core.models import Media, MediaKind
@@ -104,39 +105,46 @@ def _insert_movie() -> None:
         folder_name = service.resolve_folder_name(media)
 
     completed: dict[int, Path] = {}
+    with cli_download.download_tracker().begin(media, "links pegados", urls, settings.movies_dir / folder_name) as job:
 
-    def try_download_parts() -> list[Path]:
-        with prompts.progress_bar() as progress:
-            return service.download_parts(
-                media,
-                urls,
-                settings.movies_dir,
-                folder_name=folder_name,
-                progress_factory=part_progress_factory(progress),
-                completed=completed,
-            )
+        def try_download_parts() -> list[Path]:
+            with prompts.progress_bar() as progress:
+                return service.download_parts(
+                    media,
+                    urls,
+                    settings.movies_dir,
+                    folder_name=folder_name,
+                    progress_factory=job.wrap_factory(part_progress_factory(progress)),
+                    completed=completed,
+                )
 
-    saved_paths = run_with_retry(try_download_parts, description=title)
-    if saved_paths is None:
-        return
-    parts = f"{len(saved_paths)} partes" if len(saved_paths) > 1 else "1 archivo"
-    prompts.console.print(
-        f"[pista]Descarga completa ({parts}) en {escape(str(settings.movies_dir / folder_name))}[/pista]"
-    )
-
-    with prompts.console.status("[info]Descomprimiendo…[/info]"):
-        try:
-            video_path = service.extract_and_organize(folder_name, settings.movies_dir)
-        except ExtractionError as exc:
-            prompts.console.print(
-                f"[error]No se pudo descomprimir solo ({exc}).[/error]\n"
-                f'[pista]Puedes hacerlo a mano: cd "{settings.movies_dir / folder_name}" && '
-                f"unrar x -pzonaleros *.rar[/pista]"
-            )
+        saved_paths = run_with_retry(try_download_parts, description=title, on_error=job.note)
+        if saved_paths is None:
+            job.gave_up()
             return
+        parts = f"{len(saved_paths)} partes" if len(saved_paths) > 1 else "1 archivo"
+        prompts.console.print(
+            f"[pista]Descarga completa ({parts}) en {escape(str(settings.movies_dir / folder_name))}[/pista]"
+        )
 
-    if video_path:
-        prompts.console.print(f"[exito]✔ Listo:[/exito] {escape(str(video_path))}")
+        job.extracting()
+        with prompts.console.status("[info]Descomprimiendo…[/info]"):
+            try:
+                video_path = service.extract_and_organize(folder_name, settings.movies_dir)
+            except ExtractionError as exc:
+                job.failed(f"no se pudo descomprimir: {exc}")
+                prompts.console.print(
+                    f"[error]No se pudo descomprimir solo ({escape(str(exc))}).[/error]\n"
+                    f'[pista]Puedes hacerlo a mano: cd "{escape(str(settings.movies_dir / folder_name))}" && '
+                    f"unrar x -pzonaleros *.rar[/pista]"
+                )
+                return
+
+        if video_path:
+            job.complete(video_path)
+            prompts.console.print(f"[exito]✔ Listo:[/exito] {escape(str(video_path))}")
+        else:
+            job.failed("no apareció un video reconocible en lo descargado")
 
 
 def _insert_series(pack: bool) -> None:
@@ -242,16 +250,21 @@ def _insert_book() -> None:
     media = _make_media(title, MediaKind.BOOK)
     folder_name = sanitize_filename(title)
 
-    def try_download_parts() -> list[Path]:
-        with prompts.progress_bar() as progress:
-            return service.download_parts(
-                media,
-                urls,
-                settings.books_dir,
-                folder_name=folder_name,
-                progress_factory=part_progress_factory(progress),
-            )
+    with cli_download.download_tracker().begin(media, "link pegado", urls, settings.books_dir / folder_name) as job:
 
-    saved_paths = run_with_retry(try_download_parts, description=title)
-    if saved_paths:
-        prompts.console.print(f"[exito]✔ Guardado en[/exito] {escape(str(saved_paths[0]))}")
+        def try_download_parts() -> list[Path]:
+            with prompts.progress_bar() as progress:
+                return service.download_parts(
+                    media,
+                    urls,
+                    settings.books_dir,
+                    folder_name=folder_name,
+                    progress_factory=job.wrap_factory(part_progress_factory(progress)),
+                )
+
+        saved_paths = run_with_retry(try_download_parts, description=title, on_error=job.note)
+        if saved_paths:
+            job.complete(saved_paths[0])
+            prompts.console.print(f"[exito]✔ Guardado en[/exito] {escape(str(saved_paths[0]))}")
+        else:
+            job.gave_up()

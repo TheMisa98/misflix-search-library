@@ -1,7 +1,7 @@
 import typer
 from typer import rich_utils
 
-from misflix.cli import config, download, home, links, search, subs
+from misflix.cli import config, db, download, home, links, search, subs
 from misflix.ui.theme import CYAN, GRAY, LAVENDER, PINK, RED, YELLOW
 
 # Typer dibuja la ayuda con su propia consola y sus propios colores, y trae en ingles
@@ -107,6 +107,7 @@ def pegar() -> None:
 
 app.add_typer(subs.app, name="subs", rich_help_panel=_MORE)
 app.add_typer(config.app, name="config", rich_help_panel=_MORE)
+app.add_typer(db.app, name="db", rich_help_panel=_MORE)
 app.add_typer(search.app, name="search", rich_help_panel=_MORE)
 app.add_typer(links.app, name="links", rich_help_panel=_MORE)
 app.add_typer(download.app, name="download", rich_help_panel=_MORE)

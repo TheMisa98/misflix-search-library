@@ -570,7 +570,10 @@ services, or UI:
   `subs run RUTA` refuses a path outside the configured library instead of silently
   evaluating nothing. It also resolves
   `state_dir` (`$XDG_STATE_HOME/misflix`, default `~/.local/state/misflix`: the
-  subtitle SQLite DB and the backups of replaced `.srt`) and `cache_dir`
+  backups of replaced `.srt`, the one-pass-at-a-time lock, and the SQLite fallback
+  DB) and `database_url` (`MISFLIX_DATABASE_URL`, the PostgreSQL DB — see "Base de
+  datos" below; kept out of the dataclass `repr` so the password never gets printed)
+  and `cache_dir`
   (`$XDG_CACHE_HOME/misflix`: regenerable per-video sync references and downloaded
   subtitle archives).
   `download.run_download_flow` picks between them based on `media.kind` — no
@@ -665,7 +668,8 @@ por episodio) — ver `docs/DECISIONS.md`.
    video queda `dudoso`. El
    detalle de `no_encontrado` distingue "subdivx no tiene subtítulos de este
    episodio" de "ninguno de los N candidatos verificó".
-5. Estado en SQLite (`state_dir/subs.db`, `infra/subtitle_store.py`): estado por
+5. Estado en la base de misflix (PostgreSQL, o el SQLite `state_dir/subs.db` sin
+   `MISFLIX_DATABASE_URL`; `infra/subtitle_store.py`, ver "Base de datos"): estado por
    video, candidatos probados (no se rebajan), búsquedas cacheadas 3 días y
    registro de cada archivo escrito/respaldado/restaurado (`misflix subs
    status`). `no_encontrado`/`dudoso` se reintentan a los 7 días; `pendiente`
@@ -737,7 +741,8 @@ los créditos además se sacan del archivo final.
 - `infra/library.py` — recorre la biblioteca, lee `movie.nfo`/`tvshow.nfo`
   (título original + traducido + IMDb: "House" en disco es "House M.D." en
   subdivx) y lista los `.srt` de al lado.
-- `infra/media_probe.py`, `infra/subtitle_store.py`, `infra/notify.py`
+- `infra/media_probe.py`, `infra/subtitle_store.py` (sobre la base de misflix, ver "Base
+  de datos"), `infra/notify.py`
   (`notify-send`, para el proceso en segundo plano).
 - `cli/subs.py` + `ui/subtitles.py` — `run [RUTA] [--force] [--no-download]`,
   `daemon`, `status [RUTA] [--todos]`, `sync VIDEO SRT`, `install-service`.
@@ -759,6 +764,39 @@ los créditos además se sacan del archivo final.
   los subtítulos (bajados, resincronizados, restaurados, dudosos nuevos) y los
   nuevos que pasaron el tope van en un solo aviso al final, con nombres si son
   hasta 3. Un video que se reevalúa y queda igual no avisa.
+
+## Base de datos (`infra/sql.py`, `MISFLIX_DATABASE_URL`)
+
+- **Motores:** con `MISFLIX_DATABASE_URL` configurada (la deja `~/.config/misflix/.env`,
+  con permisos 600), todo vive en PostgreSQL: la base `misflix` del contenedor
+  `lab-postgres` (`~/labs/databases`). Sin ella, en el SQLite de siempre,
+  `state_dir/subs.db`, que es lo que usan los tests. `open_database` elige.
+- **Un solo SQL:** los stores escriben sus consultas una vez, con placeholders `?`, contra
+  el `Protocol` `Database` de `core/ports.py` (`transaction()` → `Connection.execute`).
+  `infra/sql.py` tiene las dos implementaciones (`SqliteDatabase`: una conexión por
+  operación, en modo WAL; `PostgresDatabase`: una persistente con lock, que se reabre
+  si se cayó) y lo que cambia entre motores: `create_schema` (tipos `{id}`/`{real}`/
+  `{bigint}` y columnas agregadas después), `upsert_sql` y la conversión de `?` a `%s`.
+  Las filas llegan como `tuple[object, ...]` y se convierten con `as_text`/`as_int`/
+  `as_float`, que fallan si el tipo no es el esperado.
+- **Tablas:** las seis de subtítulos (`videos`, `detections`, `probes`, `attempts`,
+  `searches`, `actions`) y `downloads` (`infra/download_store.py`).
+- **Registro de descargas:** `core/services/download_tracking.py`. La CLI (y el centro de
+  mando, con `origin="web"`) envuelve cada descarga en `DownloadTracker.begin(...)`,
+  un `TrackedDownload` usado como context manager: anota la parte y los bytes vía
+  `wrap_factory`/`wrap_callback` (como mucho una vez por segundo, salvo al completar
+  una parte), el error de cada intento fallido con `note` (lo llama `run_with_retry`
+  por su `on_error`), y termina como `completa`, `fallida` (`gave_up` deja el último
+  error), `interrumpida` (Ctrl+C) o `cancelada`. Si la base falla, se avisa una vez y la
+  descarga sigue sin registrarse: nunca la corta. `cli/download.download_tracker()` es el
+  rastreador del proceso; `tests/conftest.py` lo reemplaza por uno que no registra, para
+  que ningún test toque la base real.
+- **Migración y estado:** `misflix db` (`cli/db.py`, sobre `core/services/storage_service.py`):
+  `estado` muestra el motor y las filas por tabla; `migrar` copia todo del SQLite a
+  PostgreSQL (se niega si el destino tiene datos, salvo `--reemplazar`) y ajusta los
+  contadores de ids. Verificado en vivo el 2026-11-29: 7.100 filas idénticas.
+- **Test contra PostgreSQL real:** `tests/test_postgres_integration.py`, que se saltea salvo
+  que `MISFLIX_TEST_DATABASE_URL` apunte a una base desechable (`misflix_test`).
 
 ## Agregar un provider nuevo
 
