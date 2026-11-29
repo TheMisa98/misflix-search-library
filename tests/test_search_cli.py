@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import pytest
-import typer
 
 from misflix.cli import search
 from misflix.core.models import Author, Media, MediaKind
@@ -21,7 +20,7 @@ class FakeProvider:
 
 def _queue_inputs(monkeypatch, values: list[str]) -> None:
     values = iter(values)
-    monkeypatch.setattr(typer, "prompt", lambda *a, **k: next(values))
+    monkeypatch.setattr(search.prompts.console, "input", lambda *a, **k: next(values))
 
 
 def test_blank_input_ends_the_loop(monkeypatch):

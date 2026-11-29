@@ -21,6 +21,7 @@ from misflix.infra.imdb import resolve_title
 from misflix.infra.mediafire import MediaFireResolveError as MediaFireResolveError
 from misflix.infra.mediafire import is_mediafire_url as is_mediafire_url
 from misflix.infra.mediafire import resolve_direct_url
+from misflix.infra.net_errors import describe_link_error as describe_link_error
 from misflix.infra.zpaste import is_zpaste_url as is_zpaste_url
 from misflix.infra.zpaste import parse_paste_links
 
@@ -32,7 +33,8 @@ _EPISODE_CODE_RE = re.compile(r"(\d+)x(\d+)\s*$")
 # downloader generico) - se atrapan juntos en cli/download.py alrededor de cada punto
 # donde se baja un archivo, para poder saltear ese item y seguir con el resto en vez de
 # tumbar todo el proceso. Re-exportados aca (junto con ExtractionError, is_mediafire_url,
-# is_zpaste_url y sanitize_filename arriba) para que cli/ no importe infra/ directamente en absoluto -
+# is_zpaste_url, describe_link_error y sanitize_filename arriba) para que cli/ no importe
+# infra/ directamente en absoluto -
 # ver "Regla rapida de dependencias" en docs/ARCHITECTURE.md.
 LINK_ERRORS: tuple[type[Exception], ...] = (MediaFireResolveError, DownloadError, AntuploadResolveError)
 
@@ -254,6 +256,7 @@ class DownloadService:
         dest_dir: Path,
         folder_name: str | None = None,
         progress_factory: ProgressFactory | None = None,
+        completed: dict[int, Path] | None = None,
     ) -> list[Path]:
         """Descarga `urls` una por una, en orden, en su propia carpeta.
 
@@ -273,6 +276,14 @@ class DownloadService:
                 `resolve_folder_name(media)`.
             progress_factory: Fabrica `(indice, total) -> on_progress`
                 llamada antes de resolver cada url.
+            completed: Partes que ya terminaron en un intento anterior de
+                esta misma descarga (numero de parte 1-based -> ruta). Se
+                saltean sin volver a resolverlas, y el diccionario se va
+                completando a medida que termina cada parte nueva. Asi un
+                reintento tras un corte no le vuelve a pedir a Mediafire la
+                pagina de una parte que ya estaba bajada (verificado en vivo:
+                con Mediafire pidiendo Cloudflare, el reintento fallaba en la
+                parte 1, que ya estaba completa).
 
         Returns:
             Rutas de los archivos descargados, en el mismo orden que `urls`.
@@ -285,6 +296,14 @@ class DownloadService:
         for index, url in enumerate(urls, start=1):
             on_progress = progress_factory(index, len(urls)) if progress_factory else None
 
+            if completed is not None and index in completed:
+                done_path = completed[index]
+                if on_progress:
+                    size = done_path.stat().st_size if done_path.exists() else 0
+                    on_progress(size, size)
+                saved_paths.append(done_path)
+                continue
+
             direct_url = resolve_direct_url(url) if is_mediafire_url(url) else url
             extension = Path(direct_url.split("?", 1)[0]).suffix
             suffix = f".part{index}" if multi_part else ""
@@ -292,6 +311,8 @@ class DownloadService:
 
             self._downloader.download(direct_url, dest_path, on_progress=on_progress)
             saved_paths.append(dest_path)
+            if completed is not None:
+                completed[index] = dest_path
         return saved_paths
 
     def extract_and_organize(self, folder_name: str, dest_dir: Path) -> Path | None:

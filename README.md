@@ -33,10 +33,13 @@ misflix_search/
 ├── main.py                        # entry point, llama a misflix.cli.app
 ├── misflix/
 │   ├── cli/                       # Typer: parseo de comandos, nada de logica pesada
-│   │   ├── app.py                 # Typer() raiz, registra subcomandos
+│   │   ├── app.py                 # Typer() raiz: menu sin argumentos, atajos buscar/libro/pegar
+│   │   ├── home.py                # menu interactivo ("¿Qué quieres hacer?")
 │   │   ├── search.py              # `misflix search movies|books <query>` (+ descarga inline)
 │   │   ├── download.py            # `misflix download movies|books <source> <id>`, flujo completo
-│   │   └── config.py              # `misflix config show`
+│   │   ├── links.py               # `misflix pegar` / `links`: descargar links que ya tienes
+│   │   ├── subs.py                # `misflix subs ...`: subtitulos en español
+│   │   └── config.py              # `misflix config`: carpetas y archivos de configuracion
 │   │
 │   ├── core/                      # dominio puro, sin dependencias externas
 │   │   ├── models.py              # Media, DownloadOption, MediaKind (movie/series/book)
@@ -66,6 +69,8 @@ misflix_search/
 │   │   └── soup.py                # helpers de tipado sobre BeautifulSoup
 │   │
 │   ├── ui/                        # presentacion en terminal
+│   │   ├── theme.py               # tema SynthWave '84 (la paleta de Kitty) y la consola compartida
+│   │   ├── banner.py              # pantalla de inicio: logo de misflix y Snorlax
 │   │   ├── image_render.py        # portadas en grilla via `kitten icat` (protocolo Kitty)
 │   │   ├── views.py               # resultados de busqueda (cards + portada)
 │   │   └── prompts.py             # elegir opcion/temporada/episodio, pegar links, progreso
@@ -184,19 +189,35 @@ ahí tiene prioridad.
 
 ## Uso
 
+Lo más fácil es correr `misflix` solo: arranca con el logo y Snorlax y abre un menú
+("¿Qué quieres hacer?") con todo lo que se puede hacer, así no hace falta recordar
+ningún comando. Los colores son los de SynthWave '84, la paleta de la terminal Kitty
+(ver `misflix/ui/theme.py`). Para ir directo:
+
 ```bash
-uv run main.py search movies "nombre"          # busca peliculas/series, muestra portadas y permite descargar sin salir
-uv run main.py search books "nombre"           # idem, pero solo libros
-uv run main.py download movies <source> <id>   # descarga directo, si ya tenes el id
-uv run main.py download books <source> <id>    # idem, para un libro
-uv run main.py config show
+misflix                        # menú interactivo
+misflix buscar "la odisea"     # busca una película o serie, con portadas, y deja descargarla
+misflix libro "fundación"      # busca un libro
+misflix libro --autor asimov   # los libros de un autor
+misflix pegar                  # descarga links que ya tienes (película, serie o libro)
+misflix subs status            # estado de los subtítulos en español
+misflix config                 # carpetas donde se guarda cada cosa
+misflix -h                     # ayuda (cualquier comando acepta -h)
 ```
 
-Despues de mostrar resultados, `search movies`/`search books` pregunta que descargar. Si
-escribis un numero valido, descarga ese resultado y vuelve a preguntar; cualquier otra
-cosa — texto, o un numero fuera de rango — se toma como una busqueda nueva (no hace falta
-salir y volver a correr el comando si no encontraste lo que buscabas a la primera).
-Dejarlo en blanco es lo unico que termina el comando.
+Los comandos de antes siguen funcionando igual (`search movies|books`, `links
+movies|books`, `download movies|books <source> <id>`, `config show`). Con `uv run main.py`
+en vez de `misflix` corre el código del repo sin instalarlo.
+
+Después de mostrar resultados, misflix pregunta qué descargar: un número descarga ese
+resultado y vuelve a preguntar, `m` muestra los siguientes y cualquier otro texto busca
+otra cosa sin salir del comando. Enter vacío termina.
+
+En cualquier lista numerada (opción de descarga, temporada, episodio...), **Enter vuelve
+al paso anterior**, y si hay una sola opción se elige sola. Las preguntas de sí o no
+aceptan `s`/`n` (Enter elige la que va en mayúscula). Si una descarga se corta, misflix
+explica por qué y, al reintentar, sigue desde donde quedó: las partes que ya terminaron
+no se vuelven a bajar.
 
 ## Variables de entorno
 

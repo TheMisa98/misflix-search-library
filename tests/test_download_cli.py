@@ -103,7 +103,7 @@ def test_download_runs_the_flow_when_the_kind_matches(monkeypatch):
     calls = []
     monkeypatch.setattr(download, "run_download_flow", lambda provider, m: calls.append(m))
 
-    _download("a", "x", kinds={MediaKind.MOVIE, MediaKind.SERIES}, kind_label="una pelicula o serie")
+    _download("a", "x", kinds={MediaKind.MOVIE, MediaKind.SERIES}, expected="una película o serie")
 
     assert calls == [media]
 
@@ -115,20 +115,22 @@ def test_download_rejects_a_mismatched_kind(monkeypatch, capsys):
     monkeypatch.setattr(download, "run_download_flow", lambda provider, m: calls.append(m))
 
     with pytest.raises(typer.Exit):
-        _download("a", "x", kinds={MediaKind.MOVIE, MediaKind.SERIES}, kind_label="una pelicula o serie")
+        _download("a", "x", kinds={MediaKind.MOVIE, MediaKind.SERIES}, expected="una película o serie")
 
     assert calls == []
-    assert "book" in capsys.readouterr().out
+    assert "es libro, no una película o serie" in capsys.readouterr().out
 
 
 def test_run_with_retry_returns_the_result_without_asking_when_it_succeeds(monkeypatch):
-    monkeypatch.setattr(typer, "confirm", lambda *a, **k: (_ for _ in ()).throw(AssertionError("no deberia preguntar")))
+    monkeypatch.setattr(
+        download.prompts, "confirm", lambda *a, **k: (_ for _ in ()).throw(AssertionError("no deberia preguntar"))
+    )
 
     assert run_with_retry(lambda: "ok", description="X") == "ok"
 
 
 def test_run_with_retry_retries_once_confirmed_and_returns_the_second_attempt(monkeypatch):
-    monkeypatch.setattr(typer, "confirm", lambda *a, **k: True)
+    monkeypatch.setattr(download.prompts, "confirm", lambda *a, **k: True)
     attempts = iter([DownloadError("timeout"), "ok"])
 
     def action():
@@ -141,7 +143,7 @@ def test_run_with_retry_retries_once_confirmed_and_returns_the_second_attempt(mo
 
 
 def test_run_with_retry_gives_up_when_the_user_declines(monkeypatch):
-    monkeypatch.setattr(typer, "confirm", lambda *a, **k: False)
+    monkeypatch.setattr(download.prompts, "confirm", lambda *a, **k: False)
 
     def action():
         raise DownloadError("timeout")
@@ -150,7 +152,7 @@ def test_run_with_retry_gives_up_when_the_user_declines(monkeypatch):
 
 
 def test_run_with_retry_pauses_and_resumes_a_shared_progress_bar(monkeypatch):
-    monkeypatch.setattr(typer, "confirm", lambda *a, **k: False)
+    monkeypatch.setattr(download.prompts, "confirm", lambda *a, **k: False)
     events: list[str] = []
 
     class FakeProgress:
@@ -250,3 +252,48 @@ def test_collect_links_via_browser_asks_to_paste_directly_for_other_sites(monkey
 
     assert urls == ["https://example.com/pegado"]
     assert service.opened == ["https://anomizador.zona-leros.com/l?hs=aaa"]
+
+
+def test_run_with_retry_explains_the_failure_in_spanish(monkeypatch, capsys):
+    import httpx
+
+    monkeypatch.setattr(download.prompts, "confirm", lambda *a, **k: False)
+    request = httpx.Request("GET", "https://www.mediafire.com/file/abc/x.part3.rar/file?action=check")
+    error = DownloadError("No se pudo descargar ...: Client error '403 Forbidden' for url ...")
+    error.__cause__ = httpx.HTTPStatusError("403", request=request, response=httpx.Response(403, request=request))
+
+    def action():
+        raise error
+
+    run_with_retry(action, description="La Odisea")
+
+    out = capsys.readouterr().out
+    assert "No se pudo descargar La Odisea: el servidor negó el acceso (403)." in out
+    assert "developer.mozilla.org" not in out
+
+
+class RecordingProgress:
+    def __init__(self):
+        self.tasks: list[str] = []
+        self.updates: list[dict] = []
+
+    def add_task(self, description: str, total=None) -> int:
+        self.tasks.append(description)
+        return len(self.tasks) - 1
+
+    def update(self, task_id: int, **kwargs) -> None:
+        self.updates.append(kwargs)
+
+
+def test_progress_callback_says_what_it_is_waiting_for_until_data_arrives():
+    progress = RecordingProgress()
+
+    on_progress = download.progress_callback(progress, "Parte 3/4", waiting="conectando…")
+    assert progress.tasks == ["Parte 3/4 [pista]· conectando…[/pista]"]
+
+    on_progress(10, 100)
+    on_progress(20, 100)
+
+    descriptions = [update["description"] for update in progress.updates if "description" in update]
+    assert descriptions == ["Parte 3/4"]
+    assert progress.updates[-1] == {"total": 100, "completed": 20}

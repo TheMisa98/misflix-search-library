@@ -1,6 +1,7 @@
 from collections.abc import Set as AbstractSet
 
 import typer
+from rich.markup import escape
 
 from misflix.cli.download import run_download_flow
 from misflix.core.models import BOOK_KINDS, MOVIE_KINDS, Author, Media, MediaKind
@@ -10,15 +11,12 @@ from misflix.providers.registry import get_all_providers
 from misflix.ui import prompts, views
 from misflix.ui.image_render import FetchBytes
 
-app = typer.Typer(help="Buscar peliculas, series o libros en los repos configurados.")
+app = typer.Typer(help="Buscar películas, series o libros en los repos configurados.")
 
-_PROMPT = "Elegi un numero para descargar, escribi para buscar otra cosa, o enter para salir ›"
-_PROMPT_WITH_MORE = (
-    "Elegi un numero para descargar, escribi 'mas' para ver los siguientes, "
-    "escribi para buscar otra cosa, o enter para salir ›"
-)
-_MORE_COMMANDS = {"mas", "más"}
-_AUTHOR_RETRY_PROMPT = "Escribi otro autor para buscar, o enter para salir ›"
+_HINT = "[pista]Número → descargar · texto → buscar otra cosa · Enter → salir[/pista]"
+_HINT_WITH_MORE = "[pista]Número → descargar · m → ver más · texto → buscar otra cosa · Enter → salir[/pista]"
+_MORE_COMMANDS = {"m", "mas", "más"}
+_AUTHOR_RETRY_HINT = "[pista]Escribe otro autor, o Enter para salir[/pista]"
 
 
 class _More:
@@ -34,10 +32,16 @@ class _More:
 _MORE = _More()
 
 
-@app.command("movies")
+@app.command(
+    "movies",
+    help=(
+        "Busca películas o series y deja descargar alguna o buscar otra cosa, sin salir, "
+        "hasta que dejes la respuesta vacía."
+    ),
+)
 def movies(
-    query: str,
-    source: str = typer.Option(None, help="Limitar la busqueda a un repo especifico."),
+    query: str = typer.Argument(help="Qué película o serie buscas."),
+    source: str = typer.Option(None, help="Buscar solo en este repo."),
 ) -> None:
     """Busca peliculas o series.
 
@@ -48,19 +52,25 @@ def movies(
         query: Texto de busqueda.
         source: Si se da, restringe la busqueda a ese repo unicamente.
     """
-    _search_loop(query, source, MOVIE_KINDS)
+    browse_movies(query, source)
 
 
-@app.command("books")
+@app.command(
+    "books",
+    help=(
+        "Busca libros (o, con --autor, los libros de un autor) y deja descargar alguno o "
+        "buscar otra cosa, sin salir, hasta que dejes la respuesta vacía."
+    ),
+)
 def books(
-    query: str,
-    source: str = typer.Option(None, help="Limitar la busqueda a un repo especifico."),
+    query: str = typer.Argument(help="Qué libro (o autor, con --autor) buscas."),
+    source: str = typer.Option(None, help="Buscar solo en este repo."),
     author: bool = typer.Option(
         False,
         "--author",
         "--autor",
         "-a",
-        help="Tratar la busqueda como un autor y traer solo los libros de su pagina.",
+        help="Tomar el texto como un autor y mostrar solo los libros de su página.",
     ),
 ) -> None:
     """Busca libros.
@@ -74,6 +84,33 @@ def books(
         author: Si es True, `query` se trata como un autor: en vez de la
             busqueda normal (texto + autores + series emparejados, todo
             junto) se muestran solo los libros de la pagina de ese autor.
+    """
+    browse_books(query, source, author=author)
+
+
+def browse_movies(query: str, source: str | None = None) -> None:
+    """Busca peliculas o series y deja descargar o buscar de nuevo hasta salir.
+
+    Es lo que corren `search movies`, el atajo `misflix buscar` y el menu
+    interactivo.
+
+    Args:
+        query: Primera busqueda.
+        source: Si se da, restringe la busqueda a ese repo unicamente.
+    """
+    _search_loop(query, source, MOVIE_KINDS)
+
+
+def browse_books(query: str, source: str | None = None, author: bool = False) -> None:
+    """Busca libros (o los libros de un autor) y deja descargar o buscar de nuevo.
+
+    Es lo que corren `search books`, el atajo `misflix libro` y el menu
+    interactivo.
+
+    Args:
+        query: Primera busqueda (un titulo, o un autor si `author`).
+        source: Si se da, restringe la busqueda a ese repo unicamente.
+        author: Si es True, `query` se trata como un autor (ver `_author_loop`).
     """
     if author:
         _author_loop(query, source)
@@ -120,18 +157,19 @@ def _author_loop(query: str, source: str | None) -> None:
     next_query: str | None = query
     while next_query:
         authors = service.search_authors(next_query, source=source, kinds=BOOK_KINDS)
-        if not authors:
-            views.show_notice(f"No se encontro ningun autor para '{next_query}'.")
-            next_query = typer.prompt(_AUTHOR_RETRY_PROMPT, default="", show_default=False).strip() or None
+        picked = _pick_author(authors, next_query) if authors else None
+        if picked is None:
+            if not authors:
+                views.show_notice(f"No encontré ningún autor para «{escape(next_query)}».")
+            next_query = prompts.console.input(f"{_AUTHOR_RETRY_HINT}\n[pregunta]›[/pregunta] ").strip() or None
             continue
 
-        picked = _pick_author(authors, next_query)
         books = service.get_author_books(picked)
-        views.show_notice(f"Libros de {picked.name} ({picked.source}): {len(books)}")
+        views.show_notice(f"Libros de {escape(picked.name)} ({escape(picked.source)}): {len(books)}")
         next_query = _browse_results(books, providers)
 
 
-def _pick_author(authors: list[Author], query: str) -> Author:
+def _pick_author(authors: list[Author], query: str) -> Author | None:
     """Elige el autor a mostrar: el unico, el exacto, o el que elija el usuario.
 
     Args:
@@ -139,7 +177,7 @@ def _pick_author(authors: list[Author], query: str) -> Author:
         query: Texto que escribio el usuario.
 
     Returns:
-        El autor elegido.
+        El autor elegido, o None si el usuario presiono Enter en la lista.
     """
     if len(authors) == 1:
         return authors[0]
@@ -175,7 +213,7 @@ def _browse_results(results: list[Media], providers: dict[str, SourceProvider]) 
 def _prompt_pick_or_search_again(
     results: list[Media], start: int, end: int, providers: dict[str, SourceProvider]
 ) -> str | _More | None:
-    """Pide un numero para descargar, 'mas' para paginar, o texto para buscar de nuevo.
+    """Pide un numero para descargar, 'm' para paginar, o texto para buscar de nuevo.
 
     `[start, end)` es el rango de `results` efectivamente dibujado en
     pantalla (ver `views.show_results`, que pagina cuando no entran todos de
@@ -200,9 +238,9 @@ def _prompt_pick_or_search_again(
         numero fuera del rango visible).
     """
     has_more = end < len(results)
-    prompt_text = _PROMPT_WITH_MORE if has_more else _PROMPT
+    hint = _HINT_WITH_MORE if has_more else _HINT
     while True:
-        raw = typer.prompt(prompt_text, default="", show_default=False).strip()
+        raw = prompts.console.input(f"{hint}\n[pregunta]›[/pregunta] ").strip()
         if not raw:
             return None
 

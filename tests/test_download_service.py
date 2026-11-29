@@ -12,6 +12,7 @@ from misflix.core.services.download_service import (
     season_folder_name,
 )
 from misflix.infra.archives import ExtractionError
+from misflix.infra.downloader import DownloadError
 
 
 class FakeDownloader:
@@ -474,3 +475,49 @@ def test_links_from_browser_cache_ignores_urls_that_are_not_zpaste(monkeypatch):
 
     service = DownloadService(downloader=FakeDownloader())
     assert service.links_from_browser_cache("https://www.mediafire.com/file/abc/x.rar/file", 0) == []
+
+
+class FailingOnceDownloader(FakeDownloader):
+    """Falla la primera vez que se le pide `fail_url`, como un corte a mitad de una descarga."""
+
+    def __init__(self, fail_url: str):
+        super().__init__()
+        self._fail_url = fail_url
+        self._failed = False
+
+    def download(self, url: str, dest_path: Path, on_progress=None) -> None:
+        super().download(url, dest_path, on_progress)
+        if url == self._fail_url and not self._failed:
+            self._failed = True
+            raise DownloadError("se corto")
+        dest_path.write_bytes(b"x" * 10)
+
+
+def test_download_parts_retry_skips_parts_completed_in_a_previous_attempt(tmp_path):
+    downloader = FailingOnceDownloader(fail_url="https://host/b")
+    service = DownloadService(downloader=downloader)
+    urls = ["https://host/a", "https://host/b", "https://host/c"]
+    completed: dict[int, Path] = {}
+
+    with pytest.raises(DownloadError):
+        service.download_parts(make_media("Peli"), urls, tmp_path, folder_name="Peli", completed=completed)
+    assert completed == {1: tmp_path / "Peli" / "Peli.part1"}
+
+    progress: list[tuple[int, int, int]] = []
+
+    def factory(index: int, total: int):
+        return lambda done, size: progress.append((index, done, size))
+
+    paths = service.download_parts(
+        make_media("Peli"), urls, tmp_path, folder_name="Peli", progress_factory=factory, completed=completed
+    )
+
+    assert [url for url, _ in downloader.calls] == [
+        "https://host/a",
+        "https://host/b",
+        "https://host/b",
+        "https://host/c",
+    ]
+    assert paths == [tmp_path / "Peli" / f"Peli.part{i}" for i in (1, 2, 3)]
+    assert sorted(completed) == [1, 2, 3]
+    assert (1, 10, 10) in progress

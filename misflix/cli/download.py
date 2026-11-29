@@ -5,6 +5,7 @@ from collections.abc import Set as AbstractSet
 from pathlib import Path
 
 import typer
+from rich.markup import escape
 from rich.progress import Progress
 
 from misflix.config.settings import get_settings
@@ -15,6 +16,7 @@ from misflix.core.services.download_service import (
     DownloadService,
     ExtractionError,
     ProgressFactory,
+    describe_link_error,
     group_episodes_by_season,
     is_mediafire_url,
     is_zpaste_url,
@@ -25,8 +27,9 @@ from misflix.core.services.download_service import (
 from misflix.providers.registry import get_provider
 from misflix.ui import prompts
 from misflix.ui.image_render import FetchBytes
+from misflix.ui.labels import kind_label
 
-app = typer.Typer(help="Descargar un resultado previamente encontrado.")
+app = typer.Typer(help="Descargar un resultado ya encontrado, por su repo y su id.")
 
 
 def run_with_retry[T](action: Callable[[], T], description: str, progress: Progress | None = None) -> T | None:
@@ -63,15 +66,18 @@ def run_with_retry[T](action: Callable[[], T], description: str, progress: Progr
         except LINK_ERRORS as exc:
             if progress is not None:
                 progress.stop()
-            prompts.console.print(f"[red]No se pudo descargar {description} ({exc}).[/red]")
-            retry = typer.confirm("Reintentar la descarga?", default=True)
+            prompts.console.print(
+                f"[error]No se pudo descargar {escape(description)}: {escape(describe_link_error(exc))}.[/error]\n"
+                "[pista]Si reintentas, sigue desde donde quedó: lo que ya terminó no se vuelve a bajar.[/pista]"
+            )
+            retry = prompts.confirm("¿Reintentar la descarga?", default=True)
             if progress is not None:
                 progress.start()
             if not retry:
                 return None
 
 
-def progress_callback(progress: Progress, description: str) -> ProgressCallback:
+def progress_callback(progress: Progress, description: str, waiting: str | None = None) -> ProgressCallback:
     """Crea una tarea en `progress` y devuelve el callback que la actualiza.
 
     Centraliza el trio "crear tarea, definir on_progress, devolverlo" que se
@@ -80,14 +86,24 @@ def progress_callback(progress: Progress, description: str) -> ProgressCallback:
     Args:
         progress: Barra de progreso donde crear la tarea.
         description: Texto a mostrar para la tarea.
+        waiting: Si se da, se muestra junto a `description` hasta que llegan
+            los primeros datos (ej. "conectando…" mientras se resuelve el
+            link de Mediafire): antes la barra quedaba en "0/? bytes" sin
+            decir que estaba pasando.
 
     Returns:
         Callback `(bytes_descargados, bytes_totales)` que actualiza esa
         tarea a medida que se llama.
     """
-    task_id = progress.add_task(description, total=None)
+    initial = f"{description} [pista]· {waiting}[/pista]" if waiting else description
+    task_id = progress.add_task(initial, total=None)
+    started = waiting is None
 
     def on_progress(downloaded: int, total_bytes: int) -> None:
+        nonlocal started
+        if not started:
+            progress.update(task_id, description=description)
+            started = True
         progress.update(task_id, total=total_bytes or None, completed=downloaded)
 
     return on_progress
@@ -105,7 +121,7 @@ def part_progress_factory(progress: Progress) -> ProgressFactory:
         Fabrica `(indice, total) -> on_progress` para pasarle a
         `download_parts`.
     """
-    return lambda index, total: progress_callback(progress, f"Parte {index}/{total}")
+    return lambda index, total: progress_callback(progress, f"Parte {index}/{total}", waiting="conectando…")
 
 
 def _fixed_progress_factory(callback: ProgressCallback) -> ProgressFactory:
@@ -243,13 +259,13 @@ def extract_and_flatten(service: DownloadService, stem: str, dest_dir: Path) -> 
         video_path = service.extract_and_organize(stem, dest_dir)
     except ExtractionError as exc:
         prompts.console.print(
-            f"[red]No se pudo extraer {stem} ({exc}).[/red]\n"
-            f'[dim]Podes hacerlo a mano: cd "{dest_dir / stem}" && unrar x -pzonaleros *.rar[/dim]'
+            f"[error]No se pudo extraer {escape(stem)} ({escape(str(exc))}).[/error]\n"
+            f'[pista]Puedes hacerlo a mano: cd "{escape(str(dest_dir / stem))}" && unrar x -pzonaleros *.rar[/pista]'
         )
         return None
 
     if not video_path:
-        prompts.console.print(f"[yellow]{stem}: no se encontro un video reconocible.[/yellow]")
+        prompts.console.print(f"[aviso]{escape(stem)}: no se encontró un video reconocible.[/aviso]")
         return None
 
     final_path = dest_dir / video_path.name
@@ -288,23 +304,29 @@ def download_and_extract_episode(
         La ruta final del video, o None si se salteo (link caido y el
         usuario declino reintentar) o no se encontro un video reconocible.
     """
+    completed: dict[int, Path] = {}
 
     def try_download_parts() -> list[Path]:
         with prompts.progress_bar() as progress:
             return service.download_parts(
-                media, urls, dest_dir, folder_name=stem, progress_factory=part_progress_factory(progress)
+                media,
+                urls,
+                dest_dir,
+                folder_name=stem,
+                progress_factory=part_progress_factory(progress),
+                completed=completed,
             )
 
     result = run_with_retry(try_download_parts, description=stem)
     if result is None:
-        prompts.console.print(f"[yellow]{stem}: se salta.[/yellow]")
+        prompts.console.print(f"[aviso]{escape(stem)}: se salta.[/aviso]")
         return None
 
-    with prompts.console.status("[cyan]Extrayendo con unrar...[/cyan]"):
+    with prompts.console.status("[info]Descomprimiendo…[/info]"):
         final_path = extract_and_flatten(service, stem, dest_dir)
 
     if final_path:
-        prompts.console.print(f"[green]Listo:[/green] {final_path}")
+        prompts.console.print(f"[exito]✔ Listo:[/exito] {escape(str(final_path))}")
     return final_path
 
 
@@ -335,7 +357,7 @@ def run_download_flow(provider: SourceProvider, media: Media) -> None:
     try:
         _run_download_flow(provider, media)
     except KeyboardInterrupt:
-        prompts.console.print("\n[yellow]Descarga interrumpida.[/yellow]")
+        prompts.console.print("\n[aviso]Descarga interrumpida. Lo que ya se bajó queda guardado.[/aviso]")
 
 
 def _run_download_flow(provider: SourceProvider, media: Media) -> None:
@@ -350,6 +372,8 @@ def _run_download_flow(provider: SourceProvider, media: Media) -> None:
         return
 
     option = prompts.choose_option(options, kind=media.kind)
+    if option is None:
+        return
 
     settings = get_settings()
     if media.kind == MediaKind.MOVIE:
@@ -370,25 +394,32 @@ def _run_download_flow(provider: SourceProvider, media: Media) -> None:
             if not urls:
                 return
         else:
-            prompts.console.print("[dim]Link directo de Mediafire, se resuelve sin navegador.[/dim]")
+            prompts.console.print("[pista]Link directo de Mediafire: no hace falta el navegador.[/pista]")
 
-        with prompts.console.status("[cyan]Resolviendo nombre de carpeta...[/cyan]"):
+        with prompts.console.status("[info]Buscando el nombre de la carpeta…[/info]"):
             folder_name = service.resolve_folder_name(media)
+
+        completed: dict[int, Path] = {}
 
         def try_download_parts() -> list[Path]:
             with prompts.progress_bar() as progress:
                 return service.download_parts(
-                    media, urls, dest_dir, folder_name=folder_name, progress_factory=part_progress_factory(progress)
+                    media,
+                    urls,
+                    dest_dir,
+                    folder_name=folder_name,
+                    progress_factory=part_progress_factory(progress),
+                    completed=completed,
                 )
 
         saved_paths = run_with_retry(try_download_parts, description=media.title)
         if saved_paths is None:
             return
 
-        for path in saved_paths:
-            typer.echo(f"Guardado en {path}")
+        parts = f"{len(saved_paths)} partes" if len(saved_paths) > 1 else "1 archivo"
+        prompts.console.print(f"[pista]Descarga completa ({parts}) en {escape(str(dest_dir / folder_name))}[/pista]")
 
-        with prompts.console.status("[cyan]Extrayendo con unrar...[/cyan]"):
+        with prompts.console.status("[info]Descomprimiendo…[/info]"):
             extraction_error: ExtractionError | None
             try:
                 video_path = service.extract_and_organize(folder_name, dest_dir)
@@ -400,16 +431,16 @@ def _run_download_flow(provider: SourceProvider, media: Media) -> None:
 
         if extraction_error:
             prompts.console.print(
-                f"[red]No se pudo extraer automaticamente ({extraction_error}).[/red]\n"
-                f'[dim]Podes hacerlo a mano: cd "{dest_dir / folder_name}" && '
-                f"unrar x -pzonaleros *.rar[/dim]"
+                f"[error]No se pudo descomprimir solo ({extraction_error}).[/error]\n"
+                f'[pista]Puedes hacerlo a mano: cd "{escape(str(dest_dir / folder_name))}" && '
+                f"unrar x -pzonaleros *.rar[/pista]"
             )
         elif video_path:
-            prompts.console.print(f"[green]Listo:[/green] {video_path}")
+            prompts.console.print(f"[exito]✔ Listo:[/exito] {escape(str(video_path))}")
         return
 
     if media.kind == MediaKind.BOOK:
-        prompts.console.print(f"[dim]Descargando en {dest_dir}[/dim]")
+        prompts.console.print(f"[pista]Descargando en {escape(str(dest_dir))}[/pista]")
     elif not prompts.confirm_download(media, option, dest_dir):
         return
 
@@ -420,7 +451,7 @@ def _run_download_flow(provider: SourceProvider, media: Media) -> None:
 
     dest_path = run_with_retry(try_download, description=media.title)
     if dest_path:
-        prompts.console.print(f"[green]Guardado en {dest_path}[/green]")
+        prompts.console.print(f"[exito]✔ Guardado en[/exito] {escape(str(dest_path))}")
 
 
 def _download_series(provider: SourceProvider, series: Media, fetch_bytes: FetchBytes | None) -> None:
@@ -439,19 +470,19 @@ def _download_series(provider: SourceProvider, series: Media, fetch_bytes: Fetch
         series: Media de la ficha de la serie.
         fetch_bytes: Callback para bajar portadas (ver `run_download_flow`).
     """
-    if series.kind != MediaKind.SERIES:
-        typer.echo("No hay opciones de descarga disponibles para este resultado.")
-        return
-
-    if not isinstance(provider, SeriesProvider):
-        typer.echo("No hay opciones de descarga disponibles para este resultado.")
+    if series.kind != MediaKind.SERIES or not isinstance(provider, SeriesProvider):
+        prompts.console.print("[aviso]Este resultado no tiene opciones de descarga.[/aviso]")
         return
 
     seasons_with_packs = provider.get_seasons(series)
     mode = prompts.choose_series_mode(seasons_with_packs)
+    if mode is None:
+        return
 
     if mode == "season_pack":
         season_number = prompts.choose_season(seasons_with_packs)
+        if season_number is None:
+            return
         _download_season_packs_batch(provider, series, [season_number])
         return
 
@@ -461,17 +492,21 @@ def _download_series(provider: SourceProvider, series: Media, fetch_bytes: Fetch
 
     episodes = provider.get_episodes(series)
     if not episodes:
-        typer.echo("No se encontraron episodios para esta serie.")
+        prompts.console.print("[aviso]No se encontraron episodios para esta serie.[/aviso]")
         return
 
     if mode == "episode":
         episode_stub = prompts.choose_episode(episodes)
+        if episode_stub is None:
+            return
         _download_episodes_batch(provider, series, [episode_stub], fetch_bytes)
         return
 
     if mode == "season_batch":
         groups = group_episodes_by_season(episodes)
         season_number = prompts.choose_season(sorted(groups))
+        if season_number is None:
+            return
         _download_episodes_batch(provider, series, groups[season_number], fetch_bytes)
         return
 
@@ -506,8 +541,8 @@ def _download_season_packs_batch(provider: SeriesProvider, series: Media, season
         _download_season_packs_batch_body(provider, series, seasons)
     except KeyboardInterrupt:
         prompts.console.print(
-            "\n[yellow]Descarga interrumpida. Lo ya bajado/extraido queda guardado — "
-            "corre el mismo comando de nuevo para continuar donde quedaste.[/yellow]"
+            "\n[aviso]Descarga interrumpida. Lo que ya se bajó queda guardado: "
+            "vuelve a elegir lo mismo para seguir donde quedaste.[/aviso]"
         )
 
 
@@ -547,13 +582,13 @@ def _download_season_packs_batch_body(provider: SeriesProvider, series: Media, s
             for episode in expected_episodes
         ):
             prompts.console.print(
-                f"[dim]Temporada {season_number}: ya completa ({len(expected_episodes)} episodios), se salta.[/dim]"
+                f"[pista]Temporada {season_number}: ya completa ({len(expected_episodes)} episodios), se salta.[/pista]"
             )
             continue
 
         options = provider.get_season_download_options(series, season_number)
         if not options:
-            prompts.console.print("[yellow]Sin opciones de descarga, se salta.[/yellow]")
+            prompts.console.print("[aviso]Sin opciones de descarga, se salta.[/aviso]")
             continue
 
         option = None
@@ -561,11 +596,14 @@ def _download_season_packs_batch_body(provider: SeriesProvider, series: Media, s
             option = next((o for o in options if prompts.option_host(o) == preferred_host), None)
         if option is None:
             option = prompts.choose_option(options)
+        if option is None:
+            prompts.console.print(f"[aviso]Temporada {season_number}: se salta.[/aviso]")
+            continue
         preferred_host = prompts.option_host(option)
 
         if not option.opens_externally:
             if option.extension and (series_dir / f"{folder_name}{option.extension}").exists():
-                prompts.console.print(f"[dim]Temporada {season_number}: ya descargada, se salta.[/dim]")
+                prompts.console.print(f"[pista]Temporada {season_number}: ya descargada, se salta.[/pista]")
                 continue
 
             def try_download_season(
@@ -579,9 +617,9 @@ def _download_season_packs_batch_body(provider: SeriesProvider, series: Media, s
 
             dest_path = run_with_retry(try_download_season, description=f"la temporada {season_number}")
             if dest_path is None:
-                prompts.console.print(f"[yellow]Temporada {season_number}: se salta.[/yellow]")
+                prompts.console.print(f"[aviso]Temporada {season_number}: se salta.[/aviso]")
                 continue
-            prompts.console.print(f"[green]Guardado en {dest_path}[/green]")
+            prompts.console.print(f"[exito]✔ Guardado en[/exito] {escape(str(dest_path))}")
             continue
 
         urls = _try_resolve_without_browser(provider, option)
@@ -590,7 +628,7 @@ def _download_season_packs_batch_body(provider: SeriesProvider, series: Media, s
             if not urls:
                 continue
         else:
-            prompts.console.print("[dim]Link directo de Mediafire, se resuelve sin navegador.[/dim]")
+            prompts.console.print("[pista]Link directo de Mediafire: no hace falta el navegador.[/pista]")
 
         # Un pack de temporada en zona-leros no es un unico archivo partido en
         # volumenes (a diferencia de una pelicula con >1 link): la pagina del
@@ -606,7 +644,7 @@ def _download_season_packs_batch_body(provider: SeriesProvider, series: Media, s
                 stem = sanitize_filename(f"{series.title} - S{season_number:02d}E{episode_number:02d}")
 
                 if service.already_downloaded(season_dir, stem):
-                    prompts.console.print(f"[dim]{stem}: ya descargado, se salta.[/dim]")
+                    prompts.console.print(f"[pista]{escape(stem)}: ya descargado, se salta.[/pista]")
                     continue
 
                 def try_download_episode_part(
@@ -628,12 +666,12 @@ def _download_season_packs_batch_body(provider: SeriesProvider, series: Media, s
 
                 result = run_with_retry(try_download_episode_part, description=stem, progress=progress)
                 if result is None:
-                    prompts.console.print(f"[yellow]{stem}: se salta.[/yellow]")
+                    prompts.console.print(f"[aviso]{escape(stem)}: se salta.[/aviso]")
                     continue
 
                 final_path = extract_and_flatten(service, stem, season_dir)
                 if final_path:
-                    prompts.console.print(f"[green]Listo:[/green] {final_path}")
+                    prompts.console.print(f"[exito]✔ Listo:[/exito] {escape(str(final_path))}")
 
 
 def _download_episodes_batch(
@@ -666,8 +704,8 @@ def _download_episodes_batch(
         _download_episodes_batch_body(provider, series, episodes, fetch_bytes)
     except KeyboardInterrupt:
         prompts.console.print(
-            "\n[yellow]Descarga interrumpida. Lo ya bajado/extraido queda guardado — "
-            "corre el mismo comando de nuevo para continuar donde quedaste.[/yellow]"
+            "\n[aviso]Descarga interrumpida. Lo que ya se bajó queda guardado: "
+            "vuelve a elegir lo mismo para seguir donde quedaste.[/aviso]"
         )
 
 
@@ -693,7 +731,7 @@ def _download_episodes_batch_body(
         stem = service.resolve_episode_stem(series.title, stub.title)
         season_dir = service.resolve_season_dir(series.title, stub.title, settings.series_dir)
         if service.already_downloaded(season_dir, stem):
-            prompts.console.print(f"[dim]{stem}: ya descargado, se salta.[/dim]")
+            prompts.console.print(f"[pista]{escape(stem)}: ya descargado, se salta.[/pista]")
             continue
 
         episode = provider.get_media(stub.id)
@@ -703,7 +741,7 @@ def _download_episodes_batch_body(
 
         options = provider.get_download_options(episode)
         if not options:
-            prompts.console.print("[yellow]Sin opciones de descarga, se salta.[/yellow]")
+            prompts.console.print("[aviso]Sin opciones de descarga, se salta.[/aviso]")
             continue
 
         option = None
@@ -711,6 +749,9 @@ def _download_episodes_batch_body(
             option = next((o for o in options if prompts.option_host(o) == preferred_host), None)
         if option is None:
             option = prompts.choose_option(options)
+        if option is None:
+            prompts.console.print(f"[aviso]{escape(episode.title)}: se salta.[/aviso]")
+            continue
         preferred_host = prompts.option_host(option)
 
         stem = service.resolve_episode_stem(series.title, episode.title)
@@ -732,9 +773,9 @@ def _download_episodes_batch_body(
 
             dest_path = run_with_retry(try_download, description=episode.title)
             if dest_path is None:
-                prompts.console.print(f"[yellow]{episode.title}: se salta.[/yellow]")
+                prompts.console.print(f"[aviso]{escape(episode.title)}: se salta.[/aviso]")
                 continue
-            prompts.console.print(f"[green]Guardado en {dest_path}[/green]")
+            prompts.console.print(f"[exito]✔ Guardado en[/exito] {escape(str(dest_path))}")
             continue
 
         urls = _try_resolve_without_browser(provider, option)
@@ -743,41 +784,51 @@ def _download_episodes_batch_body(
             if not urls:
                 continue
         else:
-            prompts.console.print("[dim]Link directo de Mediafire, se resuelve sin navegador.[/dim]")
+            prompts.console.print("[pista]Link directo de Mediafire: no hace falta el navegador.[/pista]")
 
         download_and_extract_episode(service, episode, urls, season_dir, stem)
 
 
-@app.command("movies")
-def movies(source: str, media_id: str) -> None:
+@app.command(
+    "movies",
+    help="Descarga una película o serie ya identificada por su repo y su id (lo usa el flujo de búsqueda).",
+)
+def movies(
+    source: str = typer.Argument(help="Repo del resultado (ej. zona-leros)."),
+    media_id: str = typer.Argument(help="Id del resultado dentro de ese repo."),
+) -> None:
     """Descarga una pelicula o serie ya identificada.
 
     Args:
         source: Nombre del repo (ver `misflix search movies`).
         media_id: Id del resultado dentro de ese repo.
     """
-    _download(source, media_id, kinds=MOVIE_KINDS, kind_label="una pelicula o serie")
+    _download(source, media_id, kinds=MOVIE_KINDS, expected="una película o serie")
 
 
-@app.command("books")
-def books(source: str, media_id: str) -> None:
+@app.command("books", help="Descarga un libro ya identificado por su repo y su id (lo usa el flujo de búsqueda).")
+def books(
+    source: str = typer.Argument(help="Repo del resultado (ej. lectulandia)."),
+    media_id: str = typer.Argument(help="Id del resultado dentro de ese repo."),
+) -> None:
     """Descarga un libro ya identificado.
 
     Args:
         source: Nombre del repo (ver `misflix search books`).
         media_id: Id del resultado dentro de ese repo.
     """
-    _download(source, media_id, kinds=BOOK_KINDS, kind_label="un libro")
+    _download(source, media_id, kinds=BOOK_KINDS, expected="un libro")
 
 
-def _download(source: str, media_id: str, kinds: AbstractSet[MediaKind], kind_label: str) -> None:
+def _download(source: str, media_id: str, kinds: AbstractSet[MediaKind], expected: str) -> None:
     """Resuelve `media_id` en `source` y arranca el flujo de descarga si el tipo coincide.
 
     Args:
         source: Nombre del repo.
         media_id: Id del resultado dentro de ese repo.
         kinds: `MediaKind`s validos para el comando que llamo (movies/books).
-        kind_label: Texto para el mensaje de error si el tipo no coincide.
+        expected: Que se esperaba, para el mensaje de error si el tipo no
+            coincide (ej. "un libro").
 
     Raises:
         typer.Exit: Si `media.kind` no esta en `kinds`.
@@ -785,6 +836,9 @@ def _download(source: str, media_id: str, kinds: AbstractSet[MediaKind], kind_la
     provider = get_provider(source)
     media = provider.get_media(media_id)
     if media.kind not in kinds:
-        typer.echo(f"'{media_id}' en '{source}' es {media.kind.value}, no {kind_label}.")
+        prompts.console.print(
+            f"[error]«{escape(media_id)}» en {escape(source)} es {kind_label(media.kind).lower()}, "
+            f"no {expected}.[/error]"
+        )
         raise typer.Exit(code=1)
     run_download_flow(provider, media)

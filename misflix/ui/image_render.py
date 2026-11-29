@@ -12,9 +12,11 @@ import tty
 from collections.abc import Callable
 from io import StringIO
 from pathlib import Path
-from typing import NamedTuple
+from typing import Literal, NamedTuple
 
 from rich.console import Console, RenderableType
+
+from misflix.ui.theme import THEME, console
 
 FetchBytes = Callable[[str], bytes]
 
@@ -85,8 +87,26 @@ def _render_lines(renderable: RenderableType, width: int) -> list[str]:
         Las lineas renderizadas.
     """
     buffer = StringIO()
-    Console(file=buffer, width=width, force_terminal=True, color_system="standard").print(renderable)
+    Console(file=buffer, width=width, force_terminal=True, color_system=_color_system(), theme=THEME).print(renderable)
     return buffer.getvalue().splitlines()
+
+
+def _color_system() -> Literal["standard", "256", "truecolor"]:
+    """Modo de color de la consola principal, para que las cards usen el mismo.
+
+    Las cards se renderizan aparte (a un buffer, ver `_render_lines`). Antes
+    eso iba siempre en 16 colores, y los colores exactos del tema se
+    aproximaban a los mas cercanos de la paleta estandar.
+
+    Returns:
+        El modo detectado para la terminal real ("standard" si no se detecto).
+    """
+    detected = console.color_system
+    if detected == "truecolor":
+        return "truecolor"
+    if detected == "256":
+        return "256"
+    return "standard"
 
 
 def _terminal_rows() -> int | None:

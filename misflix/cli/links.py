@@ -1,6 +1,7 @@
 from pathlib import Path
 
 import typer
+from rich.markup import escape
 
 from misflix.cli.download import ExtractionError, download_and_extract_episode, part_progress_factory, run_with_retry
 from misflix.config.settings import get_settings
@@ -8,14 +9,21 @@ from misflix.core.models import Media, MediaKind
 from misflix.core.services.download_service import DownloadService, sanitize_filename, season_folder_name
 from misflix.ui import prompts
 
-app = typer.Typer(help="Insertar links ya resueltos de antes (ej. mediafire) y dejar que Misflix los organice.")
+app = typer.Typer(help="Descargar links que ya tienes (por ejemplo, de Mediafire) y dejarlos en la biblioteca.")
 
 _MANUAL_SOURCE = "manual"
 
 _INSERT_INTRO = (
-    "Pega el/los link(s) que ya tenias guardados.\n"
-    "[dim]Podes pegar todos juntos, no hace falta uno por uno ni en orden — "
-    "se detectan y ordenan solos por el numero de parte (partN) del archivo.[/dim]"
+    "Pega los links que ya tienes guardados.\n"
+    "[pista]Puedes pegarlos todos juntos y en cualquier orden: se ordenan solos por el "
+    "número de parte (partN) del archivo. Una línea vacía termina.[/pista]"
+)
+
+_MOVIE, _EPISODE, _SEASON_PACK, _BOOK = (
+    "Una película",
+    "Un episodio de una serie",
+    "Una temporada completa (un link por episodio)",
+    "Un libro",
 )
 
 
@@ -33,19 +41,44 @@ def _make_media(title: str, kind: MediaKind) -> Media:
     return Media(id="manual", title=title, kind=kind, source=_MANUAL_SOURCE, page_url="")
 
 
-@app.command("movies")
+def paste() -> None:
+    """Pregunta que se va a pegar (pelicula, serie o libro) y arranca ese flujo.
+
+    Es la entrada de `misflix pegar` y del menu interactivo: a diferencia de
+    `links movies`/`links books`, no hace falta saber de antemano que
+    subcomando corresponde.
+    """
+    _run_kind(prompts.choose_from_list("¿Qué vas a descargar?", [_MOVIE, _EPISODE, _SEASON_PACK, _BOOK]))
+
+
+@app.command("movies", help="Descarga links que ya tienes de una película o de una serie.")
 def movies() -> None:
     """Inserta links ya resueltos de una pelicula o serie."""
-    if typer.confirm("Es una serie? (No = pelicula)", default=False):
-        _insert_series()
-    else:
-        _insert_movie()
+    _run_kind(prompts.choose_from_list("¿Qué vas a descargar?", [_MOVIE, _EPISODE, _SEASON_PACK]))
 
 
-@app.command("books")
+@app.command("books", help="Descarga el link que ya tienes de un libro.")
 def books() -> None:
     """Inserta el link ya resuelto de un libro."""
     _insert_book()
+
+
+def _run_kind(choice: int | None) -> None:
+    """Arranca el flujo de pegado que corresponde a la opcion elegida.
+
+    Args:
+        choice: Indice elegido en la lista de `paste`/`movies` (las dos
+            listas comparten el orden: pelicula, episodio, temporada,
+            libro), o None si el usuario volvio sin elegir.
+    """
+    if choice == 0:
+        _insert_movie()
+    elif choice == 1:
+        _insert_series(pack=False)
+    elif choice == 2:
+        _insert_series(pack=True)
+    elif choice == 3:
+        _insert_book()
 
 
 def _insert_movie() -> None:
@@ -56,7 +89,9 @@ def _insert_movie() -> None:
     propia subcarpeta `Titulo (anio)/`), salteando el paso de abrir el
     navegador porque el link ya lo tiene el usuario.
     """
-    title = typer.prompt("Titulo de la pelicula").strip()
+    title = prompts.ask_text("Título de la película")
+    if title is None:
+        return
     media = _make_media(title, MediaKind.MOVIE)
 
     urls = prompts.collect_direct_links(intro=_INSERT_INTRO)
@@ -65,8 +100,10 @@ def _insert_movie() -> None:
 
     settings = get_settings()
     service = DownloadService()
-    with prompts.console.status("[cyan]Resolviendo nombre de carpeta...[/cyan]"):
+    with prompts.console.status("[info]Buscando el nombre de la carpeta…[/info]"):
         folder_name = service.resolve_folder_name(media)
+
+    completed: dict[int, Path] = {}
 
     def try_download_parts() -> list[Path]:
         with prompts.progress_bar() as progress:
@@ -76,42 +113,58 @@ def _insert_movie() -> None:
                 settings.movies_dir,
                 folder_name=folder_name,
                 progress_factory=part_progress_factory(progress),
+                completed=completed,
             )
 
     saved_paths = run_with_retry(try_download_parts, description=title)
     if saved_paths is None:
         return
-    for path in saved_paths:
-        typer.echo(f"Guardado en {path}")
+    parts = f"{len(saved_paths)} partes" if len(saved_paths) > 1 else "1 archivo"
+    prompts.console.print(
+        f"[pista]Descarga completa ({parts}) en {escape(str(settings.movies_dir / folder_name))}[/pista]"
+    )
 
-    with prompts.console.status("[cyan]Extrayendo con unrar...[/cyan]"):
+    with prompts.console.status("[info]Descomprimiendo…[/info]"):
         try:
             video_path = service.extract_and_organize(folder_name, settings.movies_dir)
         except ExtractionError as exc:
             prompts.console.print(
-                f"[red]No se pudo extraer automaticamente ({exc}).[/red]\n"
-                f'[dim]Podes hacerlo a mano: cd "{settings.movies_dir / folder_name}" && '
-                f"unrar x -pzonaleros *.rar[/dim]"
+                f"[error]No se pudo descomprimir solo ({exc}).[/error]\n"
+                f'[pista]Puedes hacerlo a mano: cd "{settings.movies_dir / folder_name}" && '
+                f"unrar x -pzonaleros *.rar[/pista]"
             )
             return
 
     if video_path:
-        prompts.console.print(f"[green]Listo:[/green] {video_path}")
+        prompts.console.print(f"[exito]✔ Listo:[/exito] {escape(str(video_path))}")
 
 
-def _insert_series() -> None:
-    """Pide titulo/temporada de una serie y deriva a pack completo o episodio suelto."""
-    series_title = typer.prompt("Titulo de la serie").strip()
-    season = typer.prompt("Numero de temporada", type=int)
+def _insert_series(pack: bool) -> None:
+    """Pide titulo y temporada de una serie y deriva a pack completo o episodio suelto.
 
-    if typer.confirm("Es un pack de temporada completa (un link por episodio)?", default=True):
-        _insert_season_pack(series_title, season)
-    else:
-        episode = typer.prompt("Numero de episodio", type=int)
+    Args:
+        pack: True para una temporada completa (un link por episodio), False
+            para un episodio suelto (uno o mas links, partes de ese episodio).
+    """
+    series_title = prompts.ask_text("Título de la serie")
+    if series_title is None:
+        return
+    season = prompts.ask_number("Número de temporada")
+    if season is None:
+        return
+
+    if pack:
+        start_episode = prompts.ask_number("Número del primer episodio que vas a pegar", default=1)
+        if start_episode is not None:
+            _insert_season_pack(series_title, season, start_episode)
+        return
+
+    episode = prompts.ask_number("Número de episodio")
+    if episode is not None:
         _insert_single_episode(series_title, season, episode)
 
 
-def _insert_season_pack(series_title: str, season: int) -> None:
+def _insert_season_pack(series_title: str, season: int, start_episode: int) -> None:
     """Pide un link por episodio (en orden) y baja/extrae la temporada entera.
 
     Reusa `download_and_extract_episode` (`cli/download.py`) por episodio,
@@ -121,14 +174,13 @@ def _insert_season_pack(series_title: str, season: int) -> None:
     Args:
         series_title: Titulo de la serie.
         season: Numero de temporada.
+        start_episode: Numero del primer episodio pegado.
     """
-    start_episode = typer.prompt("Numero del primer episodio pegado", type=int, default=1)
     urls = prompts.collect_direct_links(
         intro=(
-            f"Pega un link por episodio, en el orden en que van "
-            f"(el primero es el episodio {start_episode}).\n"
-            "[dim]No hace falta que traigan el numero de episodio en el nombre — "
-            "se numeran en el orden en que los pegues.[/dim]"
+            f"Pega un link por episodio, en orden (el primero es el episodio {start_episode}).\n"
+            "[pista]No hace falta que el nombre traiga el número de episodio: "
+            "se numeran en el orden en que los pegues.[/pista]"
         )
     )
     if not urls:
@@ -175,12 +227,14 @@ def _insert_book() -> None:
     se fuerza al titulo sanitizado en vez de dejar que `download_parts`
     intente resolverlo via IMDb (no tiene sentido para un libro).
     """
-    title = typer.prompt("Titulo del libro").strip()
+    title = prompts.ask_text("Título del libro")
+    if title is None:
+        return
     urls = prompts.collect_direct_links(intro=_INSERT_INTRO)
     if not urls:
         return
     if len(urls) > 1:
-        prompts.console.print("[yellow]Un libro no se parte en partes, se usa solo el primer link.[/yellow]")
+        prompts.console.print("[aviso]Un libro viene en un solo archivo: se usa solo el primer link.[/aviso]")
         urls = urls[:1]
 
     settings = get_settings()
@@ -200,4 +254,4 @@ def _insert_book() -> None:
 
     saved_paths = run_with_retry(try_download_parts, description=title)
     if saved_paths:
-        prompts.console.print(f"[green]Guardado en {saved_paths[0]}[/green]")
+        prompts.console.print(f"[exito]✔ Guardado en[/exito] {escape(str(saved_paths[0]))}")

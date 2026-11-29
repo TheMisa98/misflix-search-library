@@ -2,13 +2,13 @@ from __future__ import annotations
 
 from collections.abc import Callable
 
-from rich.console import Console
+from rich.markup import escape
 from rich.panel import Panel
 
 from misflix.core.models import Media
 from misflix.ui.image_render import Card, CoverRenderer, FetchBytes
-
-console = Console()
+from misflix.ui.labels import kind_label
+from misflix.ui.theme import console
 
 # Cada resultado puede venir de una fuente distinta; esta funcion decide,
 # para un media dado, con que cliente HTTP bajar su portada (o None para
@@ -23,7 +23,9 @@ def show_results(results: list[Media], fetcher_for: FetcherFor | None = None, st
     depende del alto real de la terminal (ver `CoverRenderer.render_grid`).
     Cada card se numera con su posicion absoluta en `results`
     (`start`+offset+1), no con su posicion dentro de la pagina, asi el
-    numero de un resultado no cambia entre paginas.
+    numero de un resultado no cambia entre paginas. El id interno del
+    resultado no se muestra: solo hace falta para `misflix download`, y el
+    flujo de busqueda ya lo resuelve solo.
 
     Args:
         results: Resultados completos a paginar (no solo los de esta pagina).
@@ -39,21 +41,19 @@ def show_results(results: list[Media], fetcher_for: FetcherFor | None = None, st
         usuario con resultados invisibles.
     """
     if not results:
-        console.print(Panel("No se encontraron resultados.", border_style="yellow", expand=False))
+        console.print(
+            Panel("No se encontraron resultados. Prueba con otras palabras.", border_style="borde.aviso", expand=False)
+        )
         return (0, 0)
 
     cards = []
     for offset, media in enumerate(results[start:]):
         i = start + offset + 1
         year = f" ({media.year})" if media.year else ""
-        author = f"[dim]{media.author}[/dim]\n" if media.author else ""
-        body = (
-            f"[bold]{media.title}[/bold]{year}\n"
-            f"{author}"
-            f"[dim]{media.kind.value} · {media.source}[/dim]\n"
-            f"[dim]id: {media.id}[/dim]"
-        )
-        panel = Panel(body, title=f"#{i}", title_align="left", border_style="cyan", expand=False)
+        author = f"[pista]{escape(media.author)}[/pista]\n" if media.author else ""
+        kind = f"[pista]{kind_label(media.kind)} · {escape(media.source)}[/pista]"
+        body = f"[bold]{escape(media.title)}[/bold]{year}\n{author}{kind}"
+        panel = Panel(body, title=f"#{i}", title_align="left", border_style="borde", expand=False)
         fetch_bytes = fetcher_for(media) if (fetcher_for and media.cover_url) else None
         cards.append(Card(panel, media.cover_url, fetch_bytes))
 
@@ -63,8 +63,8 @@ def show_results(results: list[Media], fetcher_for: FetcherFor | None = None, st
         console.print(
             Panel(
                 f"Mostrando {start + 1}-{end} de {len(results)} resultados. "
-                "Escribi 'mas' para ver los siguientes, o afina la busqueda.",
-                border_style="yellow",
+                "Escribe m para ver los siguientes, o afina la búsqueda.",
+                border_style="borde.aviso",
                 expand=False,
             )
         )
@@ -77,4 +77,4 @@ def show_notice(text: str) -> None:
     Args:
         text: Texto del aviso.
     """
-    console.print(Panel(text, border_style="yellow", expand=False))
+    console.print(Panel(text, border_style="borde.aviso", expand=False))
