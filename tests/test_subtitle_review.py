@@ -251,3 +251,17 @@ def test_review_can_forget_deleted_videos_right_away(setup, tmp_path):
 
     assert review.forget_missing(video.parent, tmp_path / "Series") == 1
     assert store.get_video(other) is None and store.get_video(video) is not None
+
+
+def test_leftover_subtitles_of_a_deleted_video_go_to_the_backup(setup, tmp_path):
+    review, store, video = setup
+    gone = video.with_name("Borrada (2019).mkv")
+    leftover = video.with_name("Borrada (2019).es.dudoso.srt")
+    leftover.write_text("1\n00:00:01,000 --> 00:00:02,000\nHola\n")
+    store.put_video(VideoRecord(path=str(gone), size=1, mtime=1.0, status="dudoso"))
+
+    assert review.forget_missing(video.parent, tmp_path / "Series") == 1
+
+    assert not leftover.exists()
+    [backup] = store.backups(gone)
+    assert Path(backup.backup).read_text().endswith("Hola\n") and backup.detail == "el video ya no está"

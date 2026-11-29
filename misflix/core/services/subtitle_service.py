@@ -302,7 +302,9 @@ class SubtitleService:
         videos = scan_library(movies_dir, series_dir)
         forgotten = 0
         if path_prefix is None:
-            forgotten = forget_missing(self.store, [movies_dir, series_dir], {v.path for v in videos})
+            forgotten = forget_missing(
+                self.store, [movies_dir, series_dir], {v.path for v in videos}, self.backup_dir / self._run_stamp
+            )
             if forgotten:
                 self.log(f"se olvidaron {forgotten} videos que ya no están en la biblioteca")
         if path_prefix is not None:
@@ -1194,7 +1196,7 @@ class SubtitleReview:
             ReviewError: Si hay una pasada en curso.
         """
         with self._lock():
-            return forget_missing(self.store, [movies_dir, series_dir])
+            return forget_missing(self.store, [movies_dir, series_dir], backup_dir=self.backup_dir)
 
     def _record(self, video_path: Path) -> VideoRecord:
         record = self.store.get_video(video_path)
@@ -1282,8 +1284,14 @@ def _advice(report: SyncReport | None, offset: float | None) -> str:
     return "La verificación no es concluyente: compara las líneas con la referencia y decide."
 
 
-def forget_missing(store: SubtitleStore, roots: Sequence[Path], present: set[Path] | None = None) -> int:
+def forget_missing(
+    store: SubtitleStore, roots: Sequence[Path], present: set[Path] | None = None, backup_dir: Path | None = None
+) -> int:
     """Olvida los videos de la base que ya no existen en la biblioteca.
+
+    Si quedaron sus subtitulos en español al lado (`.es.srt`, `.es.dudoso.srt`, por
+    ejemplo si se borro solo el video), van al respaldo: no sirven sin el video, pero
+    no se borran por si acaso.
 
     Solo mira lo que esta bajo `roots`, y solo si la carpeta existe y tiene algo: con el
     disco sin montar no se olvida nada (si no, una pasada con el disco desconectado
@@ -1294,6 +1302,7 @@ def forget_missing(store: SubtitleStore, roots: Sequence[Path], present: set[Pat
         roots: Carpetas de peliculas y de series.
         present: Videos que se acaban de encontrar al recorrer la biblioteca (ahorra un
             `stat` por video); sin ellos, se comprueba cada archivo.
+        backup_dir: Respaldo a donde mover los subtitulos sueltos (sin el, se dejan).
 
     Returns:
         Cuantos videos se olvidaron.
@@ -1314,6 +1323,12 @@ def forget_missing(store: SubtitleStore, roots: Sequence[Path], present: set[Pat
             continue
         if present is not None and path.exists():
             continue
+        if backup_dir is not None:
+            stamp = backup_dir / f"{datetime.now(UTC):%Y-%m-%d_%H%M%S}_video-borrado"
+            for suffix in (".es.srt", f"{_UNCERTAIN_SUFFIX}.srt"):
+                leftover = path.with_name(f"{path.stem}{suffix}")
+                if leftover.exists():
+                    _move_to_backup(store, stamp, path, leftover, "el video ya no está")
         store.forget(path)
         forgotten += 1
     return forgotten
