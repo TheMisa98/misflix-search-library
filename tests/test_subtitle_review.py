@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import io
 import json
+import zipfile
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -265,3 +267,74 @@ def test_leftover_subtitles_of_a_deleted_video_go_to_the_backup(setup, tmp_path)
     assert not leftover.exists()
     [backup] = store.backups(gone)
     assert Path(backup.backup).read_text().endswith("Hola\n") and backup.detail == "el video ya no está"
+
+
+def episode_setup(tmp_path):
+    """Un episodio con su .srt en español sin etiqueta y dos candidatos probados en la cache."""
+    season = tmp_path / "Show" / "Season 01"
+    season.mkdir(parents=True)
+    video = season / "Show.S01E02.mkv"
+    video.write_bytes(b"video")
+    own = season / "Show.S01E02.srt"
+    own.write_text(format_srt(SPANISH))
+    store = SubtitleStore(tmp_path / "subs.db")
+    store.put_video(VideoRecord(path=str(video), size=5, mtime=1.0, status="dudoso", detail="no concluyente"))
+    cache = tmp_path / "cache"
+    downloads = cache / "subs" / "descargas"
+    downloads.mkdir(parents=True)
+    pack = io.BytesIO()
+    with zipfile.ZipFile(pack, "w") as archive:
+        archive.writestr("Show.S01E01.srt", format_srt(OTHER_EPISODE))
+        archive.writestr("Show.S01E02.srt", format_srt(shifted(SPANISH, 1.0)))
+    (downloads / "subdivx-555.bin").write_bytes(pack.getvalue())
+    (downloads / "subdivx-555.name").write_text("pack.zip")
+    store.add_attempt(video, "subdivx", "555", "dudoso", 0.13, 3)
+    store.add_attempt(video, "subdivx", "777", "dudoso", 0.40, 3)  # no esta en la cache: no se ofrece
+    store.add_attempt(video, "subdivx", "555@S01E01", "no_coincide", 0.01, 3)
+    review = SubtitleReview(store, tmp_path / "respaldo", tmp_path / "subs.lock", cache / "subs")
+    return review, store, video, own
+
+
+def test_choices_offer_the_own_subtitle_first_then_cached_candidates_by_score(tmp_path):
+    review, _, video, _ = episode_setup(tmp_path)
+
+    keys = [choice.key for choice in review.choices(video)]
+
+    assert keys == ["junto:Show.S01E02.srt", "candidato:subdivx:555", "candidato:subdivx:555@S01E01"]
+    preview = review.preview(video)
+    assert preview.key == "junto:Show.S01E02.srt" and preview.lines and preview.label.startswith("Show.S01E02.srt")
+
+
+def test_a_cached_pack_gives_the_file_of_this_episode_or_the_one_it_was_tried_as(tmp_path):
+    review, _, video, _ = episode_setup(tmp_path)
+
+    mine = review.choice_cues(video, "candidato:subdivx:555")
+    neighbour = review.choice_cues(video, "candidato:subdivx:555@S01E01")
+
+    assert mine[0].start == SPANISH[0].start + 1.0
+    assert neighbour[0].start == OTHER_EPISODE[0].start
+    with pytest.raises(ReviewError, match="no es de este video"):
+        review.choice_cues(video, "candidato:subdivx:999")
+
+
+def test_using_the_own_subtitle_accepts_it_without_touching_it(tmp_path):
+    review, store, video, own = episode_setup(tmp_path)
+    before = own.read_text()
+
+    review.use(video, "junto:Show.S01E02.srt")
+
+    record = store.get_video(video)
+    assert own.read_text() == before and not video.with_name("Show.S01E02.es.srt").exists()
+    assert record.status == SubtitleStatus.IN_SYNC and record.subtitle_path == str(own)
+
+
+def test_using_a_candidate_writes_it_and_backs_up_the_own_one(tmp_path):
+    review, store, video, own = episode_setup(tmp_path)
+
+    review.use(video, "candidato:subdivx:555")
+
+    written = video.with_name("Show.S01E02.es.srt")
+    assert written.exists() and not own.exists()
+    assert parse_srt(written.read_text())[0].start == SPANISH[0].start + 1.0
+    assert Path(store.backups(video)[0].backup).name == "Show.S01E02.srt"
+    assert store.get_video(video).detail.startswith("elegido a mano: subdivx #555")

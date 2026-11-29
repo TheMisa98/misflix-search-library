@@ -531,3 +531,14 @@ que ya no están (`forget_missing`): su estado, ffprobe y detección; los intent
 quedan como historia. Si la carpeta de películas o de series no existe o está vacía (disco
 sin montar), no se olvida nada de ella: si no, una pasada con el disco desconectado
 vaciaría la base. `SubtitleReview.forget_missing` lo hace a pedido.
+
+## 2026-11-29 — Elegir el subtítulo de un video entre lo que tiene y los candidatos probados
+
+22 de 23 videos "dudosos" tenían su propio .srt en español sin etiqueta de idioma (puesto
+por el usuario), que solo se pudo comparar contra la voz. La revisión no lo veía (buscaba
+`.es.srt` / `.es.dudoso.srt`), así que el usuario no podía verlo ni aceptarlo, ni comparar
+con los candidatos que se probaron. `SubtitleReview.choices` junta todo: lo que está al lado
+del video y los candidatos que siguen en la caché de descargas, del mejor puntaje al peor
+(de un pack se toma el archivo del episodio, o del vecino con el que se probó). `use`
+acepta: lo que ya está al lado se acepta sin tocarlo; un candidato se escribe como
+`.es.srt` y lo anterior en español va al respaldo (nunca dos subtítulos en español).

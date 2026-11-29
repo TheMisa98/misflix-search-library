@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import shutil
 import tempfile
 from collections import Counter
@@ -78,6 +79,7 @@ __all__ = [
     "RunSummary",
     "PreviewLine",
     "ReviewError",
+    "SubtitleChoice",
     "SubtitlePreview",
     "SubtitleReview",
     "SubtitleService",
@@ -885,6 +887,8 @@ class SubtitlePreview:
         cuts: Cortes de la alineacion (cambios de desfase a lo largo del video).
         advice: Que conviene hacer, en una frase.
         can_adjust: True si hay un ajuste de tiempos seguro para aplicar.
+        key: Que opcion se mostro (ver `SubtitleReview.choices`).
+        label: Nombre de esa opcion.
     """
 
     file: Path | None
@@ -897,6 +901,26 @@ class SubtitlePreview:
     cuts: int
     advice: str
     can_adjust: bool
+    key: str = ""
+    label: str = ""
+
+
+@dataclass(frozen=True)
+class SubtitleChoice:
+    """Un subtitulo que se puede ver y elegir para un video.
+
+    Attributes:
+        key: Como pedirlo: `dudoso`, `es`, `junto:<archivo>` (un .srt al lado del video)
+            o `candidato:<repo>:<id>` (un candidato ya probado y guardado en la cache).
+        label: Nombre para mostrar.
+        verdict: Lo que dijo la verificacion, si se probo.
+        score: Su puntaje, si se probo.
+    """
+
+    key: str
+    label: str
+    verdict: str | None = None
+    score: float | None = None
 
 
 class SubtitleReview:
@@ -923,30 +947,208 @@ class SubtitleReview:
         self.lock_path = lock_path
         self.cache_dir = cache_dir
 
-    def preview(self, video_path: Path, samples: int = 8) -> SubtitlePreview:
-        """Una muestra del subtitulo y lo que dice la verificacion contra la referencia guardada.
+    def choices(self, video_path: Path) -> list[SubtitleChoice]:
+        """Los subtitulos en español que hay para un video: al lado y entre los candidatos probados.
+
+        Primero los archivos al lado del video (el dudoso, el `.es.srt` y otros .srt en
+        español); despues los candidatos que se probaron y siguen en la cache, del mejor
+        puntaje al peor. Los que ya se sabe que no corresponden van al final.
+
+        Args:
+            video_path: Video.
+
+        Returns:
+            Las opciones.
+
+        Raises:
+            ReviewError: Si el video no esta en la base.
+        """
+        self._record(video_path)
+        found: list[SubtitleChoice] = []
+        uncertain, confirmed = _uncertain_path(video_path), video_path.with_name(f"{video_path.stem}.es.srt")
+        if uncertain.exists():
+            found.append(SubtitleChoice("dudoso", f"{uncertain.name} (dudoso, al lado del video)"))
+        if confirmed.exists():
+            found.append(SubtitleChoice("es", f"{confirmed.name} (al lado del video)"))
+        for sidecar in sidecar_subtitles(video_path):
+            if sidecar.path in (uncertain, confirmed) or sidecar.language not in ("es", None):
+                continue
+            try:
+                language = detect_language(_read_cues(sidecar.path))
+            except OSError:
+                continue
+            if language == "es":
+                found.append(SubtitleChoice(f"junto:{sidecar.path.name}", f"{sidecar.path.name} (al lado del video)"))
+        candidates = [
+            attempt
+            for attempt in self.store.attempts(video_path)
+            if attempt.verdict != "sin_srt_utilizable" and self._cached_download(attempt.source, attempt.candidate_id)
+        ]
+        candidates.sort(key=lambda a: (a.verdict == SyncVerdict.WRONG, -(a.score or -1.0)))
+        for attempt in candidates:
+            label = f"{attempt.source} #{attempt.candidate_id} ({attempt.verdict.replace('_', ' ')}"
+            label += f", {attempt.score:.2f})" if attempt.score is not None else ")"
+            found.append(
+                SubtitleChoice(
+                    f"candidato:{attempt.source}:{attempt.candidate_id}", label, attempt.verdict, attempt.score
+                )
+            )
+        return found
+
+    def choice_cues(self, video_path: Path, key: str) -> list[Cue]:
+        """Las lineas de una de las opciones de `choices`.
+
+        Args:
+            video_path: Video.
+            key: Clave de la opcion.
+
+        Returns:
+            Las lineas (vacio si no se pudo leer).
+
+        Raises:
+            ReviewError: Si el video no esta en la base o la opcion no es de ese video.
+        """
+        if key not in {choice.key for choice in self.choices(video_path)}:
+            raise ReviewError("ese subtítulo no es de este video")
+        if key == "dudoso":
+            return _read_cues(_uncertain_path(video_path))
+        if key == "es":
+            return _read_cues(video_path.with_name(f"{video_path.stem}.es.srt"))
+        if key.startswith("junto:"):
+            return _read_cues(video_path.with_name(key.removeprefix("junto:")))
+        _, source, candidate_id = key.split(":", 2)
+        return self._candidate_cues(video_path, source, candidate_id)
+
+    def use(self, video_path: Path, key: str) -> str:
+        """Acepta una de las opciones como el subtitulo del video y lo da por resuelto.
+
+        - Lo que ya esta al lado del video (`es` o `junto:...`): se acepta tal cual, sin
+          tocar el archivo.
+        - El dudoso: pasa a ser `<video>.es.srt` (ver `accept`).
+        - Un candidato de la cache: se escribe como `<video>.es.srt`, y lo que hubiera en
+          español al lado (`.es.srt`, el dudoso, otros .srt en español) va al respaldo, para
+          que el video no quede con dos subtitulos en español.
+
+        Args:
+            video_path: Video.
+            key: Clave de la opcion (ver `choices`).
+
+        Returns:
+            Que se hizo, en una linea.
+
+        Raises:
+            ReviewError: Si la opcion no es de este video, esta vacia o hay una pasada en curso.
+        """
+        options = {choice.key: choice for choice in self.choices(video_path)}
+        if key not in options:
+            raise ReviewError("ese subtítulo no es de este video")
+        label = options[key].label
+        if key == "dudoso":
+            return self.accept(video_path)
+        if key == "es" or key.startswith("junto:"):
+            path = video_path.with_name(f"{video_path.stem}.es.srt" if key == "es" else key.removeprefix("junto:"))
+            with self._lock():
+                record = self._record(video_path)
+                self.store.log_action(video_path, "aceptado", path, detail="a mano: se deja tal cual")
+                self.store.put_video(
+                    replace(
+                        record,
+                        status=SubtitleStatus.IN_SYNC,
+                        detail=f"aceptado a mano: {path.name}",
+                        subtitle_path=str(path),
+                        retry_after=None,
+                        sidecars=_sidecar_signature(video_path),
+                    )
+                )
+            return f"{path.name} aceptado"
+        cues = drop_credits(self.choice_cues(video_path, key))
+        if not cues:
+            raise ReviewError("ese subtítulo está vacío")
+        with self._lock():
+            record = self._record(video_path)
+            stamp = self._stamp_dir()
+            confirmed = video_path.with_name(f"{video_path.stem}.es.srt")
+            spanish = [video_path.with_name(k.removeprefix("junto:")) for k in options if k.startswith("junto:")]
+            for old in (confirmed, _uncertain_path(video_path), *spanish):
+                if old.exists():
+                    _move_to_backup(self.store, stamp, video_path, old, f"reemplazado al elegir {label}")
+            _write_srt(confirmed, cues)
+            self.store.log_action(video_path, "elegido", confirmed, detail=f"a mano: {label}")
+            self.store.put_video(
+                replace(
+                    record,
+                    status=SubtitleStatus.IN_SYNC,
+                    detail=f"elegido a mano: {label}",
+                    subtitle_path=str(confirmed),
+                    retry_after=None,
+                    sidecars=_sidecar_signature(video_path),
+                )
+            )
+        return f"{confirmed.name} listo (desde {label})"
+
+    def _cached_download(self, source: str, candidate_id: str) -> Path | None:
+        if self.cache_dir is None:
+            return None
+        base = candidate_id.split("@", 1)[0]
+        path = self.cache_dir / "descargas" / f"{source}-{base}.bin"
+        return path if path.exists() and path.with_suffix(".name").exists() else None
+
+    def _candidate_cues(self, video_path: Path, source: str, candidate_id: str) -> list[Cue]:
+        """Las lineas de un candidato guardado en la cache, eligiendo el archivo del episodio."""
+        data = self._cached_download(source, candidate_id)
+        if data is None:
+            return []
+        season, episode = _episode_of(video_path)
+        _, _, numbered_as = candidate_id.partition("@")
+        if numbered_as:
+            # probado como un episodio vecino ("@S02E03"): se busca ese archivo dentro del pack
+            season, episode = _episode_of(Path(numbered_as))
+        with tempfile.TemporaryDirectory(prefix="misflix-subs-") as tmp:
+            root = Path(tmp) / "x"
+            try:
+                files = extract_subtitle_archive(data.with_suffix(".name").read_text(), data.read_bytes(), root)
+            except ExtractionError:
+                return []
+            names = [str(path.relative_to(root)) for path in files]
+            chosen = pick_subtitle_files(names, season, episode, None) or names
+            for name in chosen:
+                cues = _read_cues(root / name)
+                if detect_language(cues) in ("es", None) and cues:
+                    return cues
+        return []
+
+    def preview(self, video_path: Path, samples: int = 8, key: str | None = None) -> SubtitlePreview:
+        """Una muestra de un subtitulo y lo que dice la verificacion contra la referencia guardada.
 
         No extrae nada del video: usa la referencia que ya dejo en la cache una pasada.
 
         Args:
             video_path: Video.
             samples: Cuantas lineas mostrar.
+            key: Que subtitulo mostrar (ver `choices`); por defecto, el primero.
 
         Returns:
             La vista previa.
 
         Raises:
-            ReviewError: Si el video no esta en la base.
+            ReviewError: Si el video no esta en la base o la opcion no es de ese video.
         """
-        self._record(video_path)
-        file = self._subtitle_file(video_path)
-        if file is None:
-            return _empty_preview("No hay subtítulo en español al lado del video para mostrar.")
-        all_cues = _read_cues(file)
+        options = self.choices(video_path)
+        if key is None:
+            if not options:
+                return _empty_preview(
+                    "No hay ningún subtítulo en español para este video, ni al lado ni entre los probados."
+                )
+            key = options[0].key
+        label = next((choice.label for choice in options if choice.key == key), key)
+        all_cues = self.choice_cues(video_path, key)
+        file = _choice_file(video_path, key)
         if not all_cues:
             return replace(
-                _empty_preview(f"{file.name} está vacío (no tiene ninguna línea): recházalo para que se busque otro."),
+                _empty_preview(f"{label} está vacío (no tiene ninguna línea): elige otro o recházalo."),
                 file=file,
+                key=key,
+                label=label,
             )
         cues = dialogue_cues(all_cues) or all_cues
         reference = self._cached_reference(video_path)
@@ -964,7 +1166,9 @@ class SubtitleReview:
             ratio=report.alignment.ratio if report else None,
             cuts=report.alignment.cuts if report else 0,
             advice=_advice(report, offset),
-            can_adjust=report is not None and report.verdict == SyncVerdict.FIXABLE,
+            can_adjust=report is not None and report.verdict == SyncVerdict.FIXABLE and key in ("dudoso", "es"),
+            key=key,
+            label=label,
         )
 
     def adjust(self, video_path: Path) -> str:
@@ -1248,6 +1452,23 @@ def _uncertain_cues(cues: Sequence[Cue], report: SyncReport) -> list[Cue]:
 
 def _empty_preview(advice: str) -> SubtitlePreview:
     return SubtitlePreview(None, [], None, None, None, None, None, 0, advice, False)
+
+
+def _choice_file(video_path: Path, key: str) -> Path | None:
+    """El archivo al lado del video de una opcion (None para un candidato de la cache)."""
+    if key == "dudoso":
+        return _uncertain_path(video_path)
+    if key == "es":
+        return video_path.with_name(f"{video_path.stem}.es.srt")
+    if key.startswith("junto:"):
+        return video_path.with_name(key.removeprefix("junto:"))
+    return None
+
+
+def _episode_of(video_path: Path) -> tuple[int | None, int | None]:
+    """Temporada y episodio del nombre de un video (`...S02E02...`), o (None, None) si es una pelicula."""
+    match = re.search(r"[Ss](\d{1,2})[Ee](\d{1,3})", video_path.name)
+    return (int(match.group(1)), int(match.group(2))) if match else (None, None)
 
 
 def _spread(cues: Sequence[Cue], count: int) -> list[Cue]:
