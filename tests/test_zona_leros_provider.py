@@ -3,9 +3,19 @@ from __future__ import annotations
 from pathlib import Path
 
 from misflix.core.models import Media, MediaKind
-from misflix.providers.zona_leros import ZonaLerosProvider, _clean_detail_title
+from misflix.providers.zona_leros import ZonaLerosProvider, _clean_detail_title, decode_adlocker_url
 
 FIXTURES = Path(__file__).parent / "fixtures" / "zona_leros"
+
+# `hs` con el mismo esquema que el ad-locker real (url destino con percent-encoding,
+# en base64 y en ROT13 — ver `decode_adlocker_url`), generados para urls falsas.
+HS_ZPASTE = "nUE0pUZyZ0RyZxLyZxM6pTSmqTHhozI0WGWTpPHlEzSvLmRl"  # https://zpaste.net/p/abc12
+HS_MEDIAFIRE = (  # https://www.mediafire.com/file/abc123/Pelicula.part1.rar/file
+    "nUE0pUZyZ0RyZxLyZxM3q3phoJIxnJSznKWyYzAioFHlEzMcoTHyZxMuLzZkZwZyZxMDMJkcL3IfLF5jLKW0ZF5lLKVyZxMznJky"
+)
+HS_PADDED = "nUE0pUZyZ0RyZxLyZxM6pTSmqTHhozI0WGWTpPHlEat="  # https://zpaste.net/p/x
+HS_NOT_A_URL = "nT9fLD=="  # "hola"
+HS_FTP = "MaEjWGAOWGWTWGWTraOup3EyYz5yqPHlEaNyZxM4"  # ftp://zpaste.net/p/x
 
 
 class FakeResponse:
@@ -221,3 +231,90 @@ def test_get_download_options_for_episode_reads_servidor_column():
     assert all(o.size_bytes == int(3.0 * 1024**3) for o in options)
     mega = next(o for o in options if o.label == "MEGA (1080p)")
     assert mega.url == "https://anomizador.zona-leros.com/l?hs=aaa"
+
+
+def test_decode_adlocker_url_returns_the_encoded_destination():
+    assert decode_adlocker_url(f"https://anomizador.zona-leros.com/l?hs={HS_ZPASTE}") == "https://zpaste.net/p/abc12"
+    assert (
+        decode_adlocker_url(f"https://anomizador.zona-leros.com/l?hs={HS_MEDIAFIRE}")
+        == "https://www.mediafire.com/file/abc123/Pelicula.part1.rar/file"
+    )
+
+
+def test_decode_adlocker_url_tolerates_missing_or_escaped_padding_and_other_params():
+    expected = "https://zpaste.net/p/x"
+    assert decode_adlocker_url(f"https://anomizador.zona-leros.com/l?hs={HS_PADDED}") == expected
+    assert decode_adlocker_url(f"https://anomizador.zona-leros.com/l?hs={HS_PADDED.rstrip('=')}") == expected
+    assert decode_adlocker_url(f"https://anomizador.zona-leros.com/l?hs={HS_PADDED.replace('=', '%3D')}") == expected
+    assert decode_adlocker_url(f"https://anomizador.zona-leros.com/l?a=1&hs={HS_PADDED}&b=2") == expected
+
+
+def test_decode_adlocker_url_returns_none_for_other_links_or_garbage():
+    assert decode_adlocker_url("https://www.mediafire.com/file/abc/x.rar/file") is None
+    assert decode_adlocker_url("https://anomizador.zona-leros.com/l") is None
+    assert decode_adlocker_url("https://anomizador.zona-leros.com/l?hs=aaa") is None
+    assert decode_adlocker_url("https://anomizador.zona-leros.com/l?hs=no-es-base64!") is None
+    assert decode_adlocker_url(f"https://anomizador.zona-leros.com/l?hs={HS_NOT_A_URL}") is None
+    assert decode_adlocker_url(f"https://anomizador.zona-leros.com/l?hs={HS_FTP}") is None
+
+
+def test_get_download_options_decodes_adlocker_links_for_movies():
+    html = (FIXTURES / "movie_detail.html").read_text().replace("hs=4kmediafire", f"hs={HS_ZPASTE}")
+    provider = ZonaLerosProvider(http_client=FakeHttpClient(html))
+    media = Media(
+        id="blade-runner-2049-hd",
+        title="Blade Runner 2049",
+        kind=MediaKind.MOVIE,
+        source="zona-leros",
+        page_url="https://www.zona-leros.com/peliculas/blade-runner-2049-hd",
+    )
+
+    options = {o.label: o for o in provider.get_download_options(media)}
+
+    assert options["MEDIAFIRE (UHD 4K)"].url == "https://zpaste.net/p/abc12"
+    assert options["MEDIAFIRE (UHD 4K)"].opens_externally
+    # Los que no se pueden decodificar (los `hs` de mentira del fixture) quedan tal cual.
+    assert options["MEGA (UHD 4K)"].url == "https://anomizador.zona-leros.com/l?hs=4kmega"
+
+
+def test_get_download_options_decodes_adlocker_links_for_episodes():
+    html = (FIXTURES / "episode_detail.html").read_text().replace("hs=ccc", f"hs={HS_MEDIAFIRE}")
+    provider = ZonaLerosProvider(http_client=FakeHttpClient(html))
+    episode = Media(
+        id="episode:breaking-bad-5-1-h",
+        title="Breaking Bad 5x1",
+        kind=MediaKind.SERIES,
+        source="zona-leros",
+        page_url="https://www.zona-leros.com/series/episode/breaking-bad-5-1-h",
+    )
+
+    options = {o.label: o for o in provider.get_download_options(episode)}
+
+    assert options["MEDIAFIRE (1080p)"].url == "https://www.mediafire.com/file/abc123/Pelicula.part1.rar/file"
+
+
+def test_get_season_download_options_decodes_adlocker_links():
+    html = f"""
+    <ul class="ListEpisodios">
+      <li><a href="https://www.zona-leros.com/series/episode/serie-2-1-x"><span class="Capi">2x1</span></a></li>
+    </ul>
+    <div id="dw">
+      <a class="download-link" href="https://anomizador.zona-leros.com/l?hs={HS_ZPASTE}">MEDIAFIRE</a>
+      <a class="download-link" href="https://anomizador.zona-leros.com/l?hs=aaa">MEGA</a>
+    </div>
+    """
+    provider = ZonaLerosProvider(http_client=FakeHttpClient(html))
+    series = Media(
+        id="series:serie",
+        title="Serie",
+        kind=MediaKind.SERIES,
+        source="zona-leros",
+        page_url="https://www.zona-leros.com/series/serie",
+    )
+
+    options = provider.get_season_download_options(series, 2)
+
+    assert [(o.label, o.url) for o in options] == [
+        ("MEDIAFIRE", "https://zpaste.net/p/abc12"),
+        ("MEGA", "https://anomizador.zona-leros.com/l?hs=aaa"),
+    ]

@@ -11,6 +11,7 @@ from misflix.infra.antupload import download as download_from_antupload
 from misflix.infra.antupload import is_antupload_url
 from misflix.infra.archives import ExtractionError as ExtractionError
 from misflix.infra.archives import delete_rar_parts, extract_rar, find_existing_video, flatten_all_videos, flatten_video
+from misflix.infra.browser_cache import find_cached_responses
 from misflix.infra.browser_launch import open_in_browser
 from misflix.infra.downloader import DownloadError as DownloadError
 from misflix.infra.downloader import HttpxDownloader
@@ -20,6 +21,8 @@ from misflix.infra.imdb import resolve_title
 from misflix.infra.mediafire import MediaFireResolveError as MediaFireResolveError
 from misflix.infra.mediafire import is_mediafire_url as is_mediafire_url
 from misflix.infra.mediafire import resolve_direct_url
+from misflix.infra.zpaste import is_zpaste_url as is_zpaste_url
+from misflix.infra.zpaste import parse_paste_links
 
 ProgressFactory = Callable[[int, int], ProgressCallback]
 
@@ -28,8 +31,8 @@ _EPISODE_CODE_RE = re.compile(r"(\d+)x(\d+)\s*$")
 # Errores de un link caido/corte de red a mitad de descarga (antupload, mediafire o el
 # downloader generico) - se atrapan juntos en cli/download.py alrededor de cada punto
 # donde se baja un archivo, para poder saltear ese item y seguir con el resto en vez de
-# tumbar todo el proceso. Re-exportados aca (junto con ExtractionError, is_mediafire_url
-# y sanitize_filename arriba) para que cli/ no importe infra/ directamente en absoluto -
+# tumbar todo el proceso. Re-exportados aca (junto con ExtractionError, is_mediafire_url,
+# is_zpaste_url y sanitize_filename arriba) para que cli/ no importe infra/ directamente en absoluto -
 # ver "Regla rapida de dependencias" en docs/ARCHITECTURE.md.
 LINK_ERRORS: tuple[type[Exception], ...] = (MediaFireResolveError, DownloadError, AntuploadResolveError)
 
@@ -193,6 +196,32 @@ class DownloadService:
             La ruta del video si ya existe, o None.
         """
         return find_existing_video(dest_dir, stem)
+
+    def links_from_browser_cache(self, page_url: str, since: float) -> list[str]:
+        """Links de un paste de zpaste que el usuario desbloqueo en su navegador.
+
+        zpaste solo entrega los links en la respuesta al "Verify & Continue"
+        (con un Turnstile que solo resuelve un navegador real), pero el
+        navegador guarda esa respuesta en su cache de disco: leerla de ahi
+        evita que el usuario tenga que copiar y pegar los links a mano
+        (verificado en vivo 2026-11-29, ver `infra/browser_cache.py`).
+
+        Args:
+            page_url: Url del paste, tal como se abrio en el navegador.
+            since: Momento en que se abrio (segundos unix) — solo cuentan
+                las respuestas guardadas desde ahi.
+
+        Returns:
+            Los links del paste desbloqueado, ordenados por numero de parte.
+            Vacio si `page_url` no es de zpaste o todavia no se desbloqueo.
+        """
+        if not is_zpaste_url(page_url):
+            return []
+        for response in find_cached_responses(page_url, since):
+            links = parse_paste_links(response.body.decode("utf-8", errors="replace"))
+            if links:
+                return links
+        return []
 
     def resolve_folder_name(self, media: Media) -> str:
         """Nombre de carpeta estilo Plex `Titulo (anio)` para `media`.

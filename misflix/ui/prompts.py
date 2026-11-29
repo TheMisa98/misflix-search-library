@@ -3,6 +3,8 @@ from __future__ import annotations
 import re
 import select
 import sys
+import time
+from collections.abc import Callable
 from pathlib import Path
 
 import typer
@@ -466,6 +468,107 @@ def collect_direct_links(intro: str = _DEFAULT_LINKS_INTRO) -> list[str]:
             "[yellow]No se detecto ningun link en lo que pegaste — probá de nuevo (dejá vacío para cancelar).[/yellow]"
         )
 
+    _print_links_table(urls)
+    return urls
+
+
+_BROWSER_LINKS_INTRO = (
+    'Completa la verificación en el navegador (la casilla y "Verify & Continue").\n'
+    "Misflix toma los links solo en cuanto aparecen: no hace falta copiarlos.\n"
+    "[dim]Si no los detecta, presiona Enter para pegarlos a mano (o pégalos aquí directamente).[/dim]"
+)
+
+
+def wait_for_browser_links(
+    check: Callable[[], list[str]], timeout: float = 600.0, poll_interval: float = 1.5
+) -> list[str] | None:
+    """Espera a que los links aparezcan solos en el navegador, sin tener que copiarlos.
+
+    Llama a `check` cada `poll_interval` segundos hasta que devuelva links.
+    Mientras tanto, Enter pasa al paso manual (por si el navegador no los
+    guardo donde `check` los busca), y un paste con links se toma igual que
+    en `collect_direct_links`, por costumbre o por si acaso.
+
+    Args:
+        check: Devuelve los links si ya estan disponibles (ej. leidos de la
+            cache del navegador), o una lista vacia si todavia no.
+        timeout: Segundos maximos de espera antes de rendirse.
+        poll_interval: Cada cuanto llamar a `check`, en segundos.
+
+    Returns:
+        Los links detectados o pegados, en orden de parte. None si el usuario
+        presiono Enter sin pegar nada o se agoto el tiempo: ahi corresponde
+        pedirlos a mano con `collect_direct_links`.
+    """
+    console.print(Panel(_BROWSER_LINKS_INTRO, title="Esperando los links", border_style="green", expand=False))
+    links = _poll_for_links(check, timeout, poll_interval)
+    if links:
+        _print_links_table(links)
+    return links
+
+
+def _poll_for_links(check: Callable[[], list[str]], timeout: float, poll_interval: float) -> list[str] | None:
+    """Cuerpo de `wait_for_browser_links`: el bucle de espera con el spinner.
+
+    Args:
+        check: Ver `wait_for_browser_links`.
+        timeout: Ver `wait_for_browser_links`.
+        poll_interval: Ver `wait_for_browser_links`.
+
+    Returns:
+        Ver `wait_for_browser_links`.
+    """
+    deadline = time.monotonic() + timeout
+    with console.status("[cyan]Esperando a que completes la verificación en el navegador...[/cyan]"):
+        while time.monotonic() < deadline:
+            links = check()
+            if links:
+                return links
+            line = _wait_for_line(poll_interval)
+            if line is not None:
+                pasted = [_BRACKETED_PASTE_RE.sub("", raw) for raw in [line, *_drain_buffered_lines()]]
+                return _parse_pasted_links(pasted) or None
+    console.print("[yellow]No se detectaron los links a tiempo.[/yellow]")
+    return None
+
+
+def _wait_for_line(timeout: float) -> str | None:
+    """Espera hasta `timeout` segundos a que el usuario escriba una linea.
+
+    Args:
+        timeout: Segundos maximos de espera.
+
+    Returns:
+        La linea (con su salto de linea), o None si no llego ninguna. Sin una
+        terminal de por medio (ej. en tests) solo espera y devuelve None.
+    """
+    if not sys.stdin.isatty():
+        time.sleep(timeout)
+        return None
+    ready, _, _ = select.select([sys.stdin], [], [], timeout)
+    return sys.stdin.readline() if ready else None
+
+
+def _drain_buffered_lines() -> list[str]:
+    """Lee las lineas que ya estan esperando en stdin, sin bloquear.
+
+    Returns:
+        Las lineas que llegaron pegadas junto con la anterior (ver
+        `_read_buffered_line`). Corta en un fin de archivo (linea vacia, sin
+        salto de linea) para no quedarse leyendo para siempre.
+    """
+    lines: list[str] = []
+    while line := _read_buffered_line():
+        lines.append(line)
+    return lines
+
+
+def _print_links_table(urls: list[str]) -> None:
+    """Muestra los links detectados con su numero de parte.
+
+    Args:
+        urls: Links a mostrar, ya ordenados.
+    """
     table = Table(title="Links detectados", border_style="green", header_style="bold green")
     table.add_column("Parte", justify="right")
     table.add_column("Link")
@@ -473,8 +576,6 @@ def collect_direct_links(intro: str = _DEFAULT_LINKS_INTRO) -> list[str]:
         part = part_number(url)
         table.add_row(str(part) if part else "-", url)
     console.print(table)
-
-    return urls
 
 
 def progress_bar() -> Progress:

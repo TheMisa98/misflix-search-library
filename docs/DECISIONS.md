@@ -354,3 +354,49 @@ la `cf_clearance` del navegador y lo abre solo si esa cookie ya no alcanza. Los 
 directos (`download*.mediafire.com`) no estaban desafiados, así que la descarga en sí
 sigue con httpx. Se mantiene httpx como primer intento porque es lo normal y no
 depende del navegador.
+
+## 2026-11-29 — Decodificar el ad-locker de zona-leros en vez de abrirlo
+
+El `hs` de `anomizador.zona-leros.com/l?hs=...` no protege nada: es la url destino con
+percent-encoding, pasada a base64 y después a ROT13. Verificado en vivo con los 33
+links del ad-locker que había en el historial del navegador: todos se decodificaron
+así, 31 a un paste de zpaste.net y 2 directo a Mediafire. El provider lo decodifica al
+armar las opciones. Un destino de Mediafire se baja sin navegador ni request de
+prueba, y un paste de zpaste se abre directo, sin pasar por la página del ad-locker,
+que está en zona-leros y cae junto con el sitio. Si zona-leros cambia la codificación,
+el `hs` no decodifica y la opción queda con el link del ad-locker como antes: el flujo
+viejo (GET de prueba y después el navegador) sigue intacto para ese caso.
+
+## 2026-11-29 — Tomar los links de zpaste de la caché HTTP del navegador
+
+El paso manual de una película o un pack era resolver el Turnstile de zpaste, copiar
+los links y pegarlos en la terminal. zpaste entrega los links solo en la respuesta al
+"Verify & Continue", y el token de Turnstile solo lo genera un navegador real.
+Verificado en vivo: después de resolverlo en Zen, un GET de la misma url con las
+cookies del navegador (`cf_clearance` y `zpastenet_session`) vuelve a mostrar el
+formulario, porque zpaste no guarda el desbloqueo en la sesión. Pero el navegador
+guarda esa respuesta (el POST) en su caché de disco, `cache2`, con el cuerpo tal como
+llegó (zstd). `infra/browser_cache.py` la lee de ahí: misflix abre el paste, espera a
+que aparezca una respuesta nueva para esa url con `div#zPaste-links` y sigue solo. El
+usuario resuelve el Turnstile y no copia nada.
+
+**Motivo**: es el mismo patrón que la `cf_clearance` (`browser_cookies.py`): leer el
+perfil del navegador real en vez de automatizarlo. No hay nada que instalar y no agrega
+dependencias, porque zstd viene en la stdlib desde Python 3.14 (`compression.zstd`).
+
+**Descartado**:
+- Hacer el POST desde misflix: necesita un token de Turnstile, y automatizar el
+  navegador para sacarlo no funciona (Cloudflare detecta CDP, ver la decisión de
+  ~2026-08 sobre `DynamicProvider`).
+- Una extensión o un userscript que mande los links a un servidor local: es robusto,
+  pero hay que instalar una extensión en Zen y mantener un servidor escuchando.
+- Vigilar el portapapeles: sigue haciendo falta un clic para copiar, y en Wayland
+  depende de `wl-paste`.
+- Leer el árbol de accesibilidad (AT-SPI): frágil, y Firefox solo lo arma con la
+  accesibilidad activada.
+
+**Riesgo aceptado**: el formato de `cache2` no es una API pública de Firefox. Está
+anotado en el módulo (versión 4, verificada en vivo) y probado con entradas
+sintéticas. Si cambia, o el cuerpo viene en `br`, la entrada se ignora en silencio y el
+flujo cae al pegado manual de siempre. Enter durante la espera (o pegar los links igual)
+lleva al mismo paso manual.

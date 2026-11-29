@@ -30,7 +30,7 @@ este archivo se actualiza en el mismo cambio (ver regla en `CLAUDE.md`).
   cada uno desde su propio módulo de `infra/`) se re-exporta desde
   `core/services/download_service.py` — el único punto de contacto entre la
   capa de comandos y los detalles técnicos (`LINK_ERRORS`, `ExtractionError`,
-  `is_mediafire_url`, `sanitize_filename`). Lo mismo para subtítulos:
+  `is_mediafire_url`, `is_zpaste_url`, `sanitize_filename`). Lo mismo para subtítulos:
   `cli/subs.py` toma todo (incluido `LibraryVideo`, `notify`, `open_store`) de
   `core/services/subtitle_service.py`.
 - `misflix/cli/` y `misflix/ui/` son la única capa que puede importar
@@ -159,9 +159,12 @@ services, or UI:
     Both batch loops (`_download_season_packs_batch`, `_download_episodes_batch`) —
     always a "batch", even for the batch-of-one single-season/single-episode case —
     follow the same shape and cannot remove the one truly manual step: each
-    season/episode page needs its own fresh Turnstile solve (see the ad-locker note
-    below), so the browser still opens and `collect_direct_links` still runs once per
-    item. What they do remove is having to re-run the CLI and re-pick options for
+    season/episode paste needs its own fresh Turnstile solve (see the ad-locker note
+    below), so the browser still opens once per item (`_collect_links_via_browser`).
+    The links themselves no longer have to be copied, though: they're picked up from
+    the browser's own HTTP cache as soon as the solve lands, with
+    `collect_direct_links` only as the fallback. What they do remove is having to
+    re-run the CLI and re-pick options for
     every item, and (when there's more than one) they ask to start just once
     (`prompts.confirm_batch_download`), reuse whichever host (MEGA/MEDIAFIRE) was
     picked for the first item on every later one where that host is available
@@ -237,10 +240,13 @@ services, or UI:
   return `None`. Its sibling `extract_and_organize_season` (keeps *every* video found in
   one `.rar`, for a hypothetical provider whose season pack truly is one combined
   multi-episode archive) currently has no caller, since zona-leros's season packs turned
-  out to be one independent `.rar` per episode instead (see above); and
+  out to be one independent `.rar` per episode instead (see above);
   `resolve_episode_stem` / `resolve_season_dir`
   (Plex-style `Serie - SxxEyy` file naming and `Serie/Season NN` folder for a single
-  episode downloaded outside of a season pack). The module-level functions
+  episode downloaded outside of a season pack); and `links_from_browser_cache` (the
+  links of a zpaste paste the user unlocked in the browser, read from the browser's
+  HTTP cache — see the ad-locker note under `providers/` below). The module-level
+  functions
   `parse_episode_code` (extracts `(season, episode)` from a scraped episode title like
   `"Breaking Bad 5x1"`; `None` when a title has no `SxE`-shaped code),
   `group_episodes_by_season`, and `season_folder_name` (the shared `Season NN` format,
@@ -271,24 +277,39 @@ services, or UI:
     with the `div#dw` download block(s) that follow it (there's no container element
     that groups them — see `_season_download_blocks`); not every series offers season
     packs. `get_download_options`/`get_season_download_options` only surface
-    MEGA/MEDIAFIRE buttons (the other hosts are noise); `option.url` for all of them is
-    **always** a second-layer ad-locker link (`anomizador.zona-leros.com` → `zpaste.net`
-    or similar), never a direct host link — that part of the old docs here was accurate.
-    What turned out to be wrong: not every ad-locker link actually gates behind a fresh
-    Turnstile solve. Verified live (see `download.py`'s `_try_resolve_without_browser`):
-    a MEDIAFIRE ad-locker link for a movie sits behind a real Cloudflare challenge (a
-    plain request to it gets `cf-mitigated: challenge`/403), but the *same kind* of link
-    for an episode is sometimes nothing more than a plain HTTP redirect chain straight to
-    `mediafire.com` — no JS, no challenge, resolved instantly with the existing
-    `cf_clearance` cookie. So before committing to the manual step, every
-    `opens_externally` option gets one cheap probe first:
-    `CloudflareHttpClient.try_get(option.url)` (a single non-escalating request — see
-    below, it never opens a browser on its own) and, if the final URL after redirects is
-    a `mediafire.com` link, that's used directly, skipping
-    `confirm_open_externally`/`collect_direct_links` entirely. Whenever the probe fails
-    or lands somewhere else (still on the ad-locker, MEGA, an actual challenge), the user
-    finishes it by hand in the browser and pastes the resulting direct links back into
-    the CLI as before (see `ui/prompts.collect_direct_links`).
+    MEGA/MEDIAFIRE buttons (the other hosts are noise). Every button's `href` is a
+    second-layer ad-locker link (`anomizador.zona-leros.com/l?hs=...`), never a direct
+    host link — but the ad-locker doesn't actually hide anything: `hs` is just the
+    destination URL, percent-encoded, base64'd and then ROT13'd. Verified live
+    (2026-11-29): all 33 ad-locker links in the browser history decoded that way, 31 to
+    a `zpaste.net` paste and 2 straight to `mediafire.com`. So the provider decodes it
+    up front (`decode_adlocker_url`, applied by every option builder through
+    `_download_url`) and `option.url` is the real destination; only an `hs` that
+    doesn't decode keeps the raw ad-locker link. This also skips the ad-locker page
+    itself, which is hosted on zona-leros and goes down along with the site. Options
+    stay `opens_externally=True` either way. In `download.py`,
+    `_try_resolve_without_browser` then uses a Mediafire destination directly (no
+    browser, no request), sends a zpaste paste straight to the browser step, and only
+    probes what's left (an ad-locker link that didn't decode) with
+    `CloudflareHttpClient.try_get` — a single non-escalating request (see below, it
+    never opens a browser on its own). That probe predates the decoding: verified live
+    back then, some episode ad-locker links were a plain HTTP redirect chain straight
+    to `mediafire.com`, so if the probe lands there, that link is used directly.
+
+    A zpaste paste (`infra/zpaste.py`) is where the one manual step lives: its content
+    only comes back as the response to a "Verify & Continue" form that needs a
+    Turnstile token, which only a real browser produces. Verified live (2026-11-29):
+    after the user solves it in Zen, a GET of the same URL with the browser's cookies
+    (`cf_clearance` + `zpastenet_session`) still shows the form — zpaste doesn't keep
+    the unlock in the session — so the site won't hand the links to anything but the
+    browser that solved it. The browser does store that POST response in its HTTP disk
+    cache, though (`infra/browser_cache.py`), so `download.py`'s
+    `_collect_links_via_browser` opens the paste, notes when, and
+    `prompts.wait_for_browser_links` polls `DownloadService.links_from_browser_cache`
+    until a response for that URL written since then has the links
+    (`div#zPaste-links`). The user only solves the Turnstile; nothing gets copied.
+    Pressing Enter (or pasting the links anyway), a timeout, or any non-zpaste
+    destination falls back to pasting them by hand (`prompts.collect_direct_links`).
   - **`lectulandia.py`** — book provider (epub/pdf) for lectulandia.com. Unlike
     zona-leros, a plain GET isn't challenged here (verified live), so this is a
     plain `StaticProvider`, no Cloudflare workaround needed. Each format button on
@@ -361,9 +382,23 @@ services, or UI:
   - `browser_cookies.py` — reads `cf_clearance` (and friends) straight out of the
     Firefox/Zen `cookies.sqlite` for a given domain, copying the db first since the
     browser holds it locked.
+  - `browser_cache.py` — `find_cached_responses(url, since)`: the responses the
+    browser stored in its HTTP disk cache (`~/.cache/zen|mozilla/firefox/*/cache2/
+    entries`) for a URL since a given moment, newest first, body already decompressed
+    (zstd/gzip/deflate — `br` is skipped rather than adding a dependency for it).
+    Firefox's `cache2` entry format isn't a public API: it's written down in a comment
+    at the top of the module, verified live (2026-11-29, format version 4), and
+    anything that doesn't parse is skipped instead of raising, which just means the
+    caller falls back to the manual paste. It filters by mtime before opening anything
+    and reads only an entry's trailing metadata until the URL matches (verified live:
+    ~17.5k entries scanned in ~70 ms).
+  - `zpaste.py` — `is_zpaste_url`, and `parse_paste_links`: the `<a href>`s inside
+    `div#zPaste-links` of an unlocked paste, sorted by `partN`; empty for the locked
+    page, which only has the Turnstile form.
   - `browser_launch.py` — opens a URL in the user's real Zen/Firefox binary (never a
-    Playwright-controlled one — see above); also used to open the ad-locker link for
-    `opens_externally` options.
+    Playwright-controlled one — see above); also used to open an `opens_externally`
+    option's page (normally a zpaste paste, see the ad-locker note above) for the
+    manual step.
   - `mediafire.py` — scrapes the direct `download*.mediafire.com` link out of
     `#downloadButton`, normally with plain httpx. Mediafire usually isn't behind
     Cloudflare, but verified live (2026-11-29): after several GB downloaded in a row
@@ -457,7 +492,9 @@ services, or UI:
   (`choose_series_mode` always offers all of `season_pack` — only when packs
   exist —, `season_batch`, `series_batch`, `episode`), `confirm_batch_download` (asked
   once before a batch loop, not per episode), `confirm_download` vs.
-  `confirm_open_externally` + `collect_direct_links` (paste-all, auto-sorts by the
+  `confirm_open_externally` + `wait_for_browser_links` (polls a `check` callback —
+  the browser-cache capture above — under a spinner; Enter, or pasting links anyway,
+  hands over to the manual step) + `collect_direct_links` (paste-all, auto-sorts by the
   `partN` in the filename; disables Kitty's bracketed-paste wrapping while reading so a
   multi-line paste doesn't interleave with the prompt) and `progress_bar` (per-part rich
   progress).
