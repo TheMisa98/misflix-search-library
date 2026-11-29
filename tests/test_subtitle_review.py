@@ -221,3 +221,33 @@ def test_a_senseless_alignment_keeps_the_original_times():
     kept = subtitle_service._uncertain_cues(SPANISH, report)
 
     assert len(kept) == len(SPANISH) and kept[3].start == SPANISH[3].start
+
+
+def test_deleted_videos_are_forgotten_but_not_with_the_disk_unmounted(tmp_path):
+    store = SubtitleStore(tmp_path / "subs.db")
+    movies, series = tmp_path / "Peliculas", tmp_path / "Series"
+    (series / "Grimm" / "Season 5").mkdir(parents=True)
+    movies.mkdir()
+    kept = movies / "Peli (2020).mkv"
+    kept.write_bytes(b"v")
+    gone = series / "Grimm" / "Season 5" / "Grimm.S05E09.mp4"
+    for path in (kept, gone):
+        store.put_video(VideoRecord(path=str(path), size=1, mtime=1.0, status="dudoso"))
+    store.add_attempt(gone, "subdivx", "1", "dudoso", 0.1, 3)
+
+    # el disco "desmontado": la carpeta de series no existe
+    assert subtitle_service.forget_missing(store, [tmp_path / "no-montado"]) == 0
+    assert store.get_video(gone) is not None
+
+    assert subtitle_service.forget_missing(store, [movies, series]) == 1
+    assert store.get_video(gone) is None and store.get_video(kept) is not None
+    assert store.attempts(gone)  # la historia se conserva
+
+
+def test_review_can_forget_deleted_videos_right_away(setup, tmp_path):
+    review, store, video = setup
+    other = video.with_name("Borrada (2019).mkv")
+    store.put_video(VideoRecord(path=str(other), size=1, mtime=1.0, status="no_encontrado"))
+
+    assert review.forget_missing(video.parent, tmp_path / "Series") == 1
+    assert store.get_video(other) is None and store.get_video(video) is not None
