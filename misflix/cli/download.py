@@ -1,8 +1,7 @@
-import re
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from collections.abc import Set as AbstractSet
-from dataclasses import replace
+from contextlib import contextmanager
 from functools import lru_cache
 from pathlib import Path
 
@@ -13,22 +12,19 @@ from rich.progress import Progress
 from misflix.config.settings import get_settings
 from misflix.core.models import BOOK_KINDS, MOVIE_KINDS, DownloadOption, Media, MediaKind
 from misflix.core.ports import ProgressCallback, SeriesProvider, SourceProvider
+from misflix.core.services import series_download
 from misflix.core.services.download_service import (
     LINK_ERRORS,
     DownloadService,
     DownloadTracker,
     ExtractionError,
     ProgressFactory,
-    TrackedDownload,
     describe_link_error,
     group_episodes_by_season,
-    is_mediafire_url,
     is_zpaste_url,
     open_database,
-    parse_episode_code,
-    sanitize_filename,
-    season_folder_name,
 )
+from misflix.core.services.series_download import SeriesDownloader
 from misflix.providers.registry import get_provider
 from misflix.ui import prompts
 from misflix.ui.image_render import FetchBytes
@@ -156,65 +152,6 @@ def part_progress_factory(progress: Progress) -> ProgressFactory:
     return lambda index, total: progress_callback(progress, f"Parte {index}/{total}", waiting="conectando…")
 
 
-def _fixed_progress_factory(callback: ProgressCallback) -> ProgressFactory:
-    """Adapta un callback ya creado a la firma de `ProgressFactory`.
-
-    Para cuando `download_parts` se llama con una sola url dentro de un loop
-    que ya gestiona su propia tarea de progreso (ver
-    `_download_season_packs_batch`), en vez de dejar que `download_parts`
-    cree una tarea nueva por parte.
-
-    Args:
-        callback: Callback de progreso ya creado.
-
-    Returns:
-        Fabrica que ignora `(indice, total)` y siempre devuelve `callback`.
-    """
-    return lambda index, total: callback
-
-
-def _try_resolve_without_browser(provider: SourceProvider, option: DownloadOption) -> list[str] | None:
-    """Prueba resolver `option.url` sin abrir el navegador.
-
-    zona-leros ya decodifica su ad-locker al armar las opciones (ver
-    `decode_adlocker_url` en `providers/zona_leros.py`), asi que `option.url`
-    suele ser el destino real: si es Mediafire, ya es el link buscado; si es
-    un paste de zpaste, exige un Turnstile en el navegador si o si y no vale
-    la pena probarlo. Solo si quedo otra cosa (ej. un link del ad-locker que
-    no se pudo decodificar) se prueba un GET directo, que a veces es una
-    cadena de redirects hasta Mediafire sin ningun desafio de por medio
-    (verificado en vivo) — `CloudflareHttpClient.try_get` no escala a abrir
-    el navegador si sale desafiado, asi que esto nunca dispara el paso manual
-    por su cuenta.
-
-    Args:
-        provider: Provider que resolvio `option` (debe tener un atributo
-            `http` con `try_get` para el GET de prueba; si no, se asume que
-            hace falta el paso manual).
-        option: Opcion `opens_externally` a intentar resolver.
-
-    Returns:
-        Una lista de un solo url (el link directo de Mediafire), o None si
-        no se pudo resolver sin navegador (ahi si hace falta el navegador).
-    """
-    if is_mediafire_url(option.url):
-        return [option.url]
-    if is_zpaste_url(option.url):
-        return None
-
-    http = getattr(provider, "http", None)
-    try_get = getattr(http, "try_get", None)
-    if try_get is None:
-        return None
-
-    response = try_get(option.url)
-    if response is None:
-        return None
-
-    final_url = str(response.url)
-    return [final_url] if is_mediafire_url(final_url) else None
-
-
 def _collect_links_via_browser(
     service: DownloadService, media: Media, option: DownloadOption, dest_dir: Path
 ) -> list[str]:
@@ -247,125 +184,133 @@ def _collect_links_via_browser(
     return prompts.collect_direct_links()
 
 
-_URL_EPISODE_CODE_RE = re.compile(r"[Ss](\d{1,2})[Ee](\d{1,2})")
+class TerminalUI:
+    """`DownloadUI` de la terminal: los mismos prompts, mensajes y barras de siempre."""
+
+    def __init__(self, fetch_bytes: FetchBytes | None = None):
+        """Inicializa la interfaz.
+
+        Args:
+            fetch_bytes: Callback para bajar portadas (ver `run_download_flow`).
+        """
+        self.fetch_bytes = fetch_bytes
+
+    def info(self, text: str) -> None:
+        """Aviso neutro."""
+        prompts.console.print(f"[pista]{escape(text)}[/pista]")
+
+    def warn(self, text: str) -> None:
+        """Algo que salio mal pero no corta el lote."""
+        prompts.console.print(f"[aviso]{escape(text)}[/aviso]")
+
+    def saved(self, path: Path) -> None:
+        """Un archivo quedo listo."""
+        prompts.console.print(f"[exito]✔ Listo:[/exito] {escape(str(path))}")
+
+    def section(self, text: str) -> None:
+        """Empieza un item de un lote."""
+        prompts.console.rule(text)
+
+    def choose_option(self, options: list[DownloadOption]) -> DownloadOption | None:
+        """Pregunta que opcion bajar."""
+        return prompts.choose_option(options)
+
+    @contextmanager
+    def progress(self, description: str) -> Iterator[ProgressCallback]:
+        """Barra de progreso de un archivo."""
+        with prompts.progress_bar() as bar:
+            yield progress_callback(bar, description)
+
+    @contextmanager
+    def parts_progress(self) -> Iterator[ProgressFactory]:
+        """Barra de progreso con una tarea por parte."""
+        with prompts.progress_bar() as bar:
+            yield part_progress_factory(bar)
+
+    def browser_links(
+        self, service: DownloadService, media: Media, option: DownloadOption, dest_dir: Path
+    ) -> list[str]:
+        """Abre el navegador y toma los links (o pide pegarlos)."""
+        return _collect_links_via_browser(service, media, option, dest_dir)
+
+    def retry[T](self, action: Callable[[], T], description: str, on_error: Callable[[str], None]) -> T | None:
+        """Pregunta si reintentar cada corte de red."""
+        return run_with_retry(action, description=description, on_error=on_error)
+
+    def episode(self, episode: Media) -> None:
+        """Muestra la portada del episodio."""
+        prompts.show_cover(episode, fetch_bytes=self.fetch_bytes, landscape=True)
 
 
-def _parse_code_from_url(url: str) -> tuple[int, int] | None:
-    """Extrae el codigo de temporada/episodio de la url de un archivo.
-
-    Asi vienen nombrados los packs de temporada de zona-leros, donde cada
-    url es el .rar completo de un episodio, no un volumen mas de un archivo
-    mas grande.
-
-    Args:
-        url: Url del archivo, ej. ".../RCKYMRTS01E01_ZL.rar/file".
-
-    Returns:
-        `(temporada, episodio)`, o None si la url no trae ese codigo.
-    """
-    match = _URL_EPISODE_CODE_RE.search(url)
-    return (int(match.group(1)), int(match.group(2))) if match else None
+# Re-exportados con su nombre de siempre (los usan `cli/links.py` y los tests).
+_try_resolve_without_browser = series_download.try_resolve_without_browser
+_parse_code_from_url = series_download.parse_code_from_url
 
 
 def extract_and_flatten(service: DownloadService, stem: str, dest_dir: Path) -> Path | None:
-    """Extrae el .rar bajado en `dest_dir/<stem>` y deja el video en `dest_dir`.
-
-    Mediafire a veces sirve el video ya sin comprimir (`extract_and_organize`
-    reconoce ese caso tambien). `extract_and_organize` nombra el video igual
-    que la carpeta que lo contiene, asi que esto lo mueve un nivel hacia
-    arriba (a la raiz de `dest_dir`) y borra la subcarpeta ya vacia.
+    """Extrae lo bajado en `dest_dir/<stem>` y deja el video en `dest_dir` (ver `series_download`).
 
     Args:
-        service: Servicio con el que extraer/organizar.
-        stem: Carpeta (bajo `dest_dir`) donde se bajo el archivo, y nombre
-            de archivo a usar para el video.
-        dest_dir: Carpeta donde debe quedar el video ya organizado.
+        service: Servicio de descargas.
+        stem: Carpeta donde se bajo, y nombre del video final.
+        dest_dir: Carpeta donde debe quedar el video.
 
     Returns:
-        La ruta final del video, o None si no se encontro ninguno
-        reconocible (con lo que se haya bajado intacto, para revisar a
-        mano) o si la extraccion fallo (se avisa al usuario con el comando
-        para hacerlo a mano).
+        El video, o None si no se pudo.
     """
-    try:
-        video_path = service.extract_and_organize(stem, dest_dir)
-    except ExtractionError as exc:
-        prompts.console.print(
-            f"[error]No se pudo extraer {escape(stem)} ({escape(str(exc))}).[/error]\n"
-            f'[pista]Puedes hacerlo a mano: cd "{escape(str(dest_dir / stem))}" && unrar x -pzonaleros *.rar[/pista]'
-        )
-        return None
-
-    if not video_path:
-        prompts.console.print(f"[aviso]{escape(stem)}: no se encontró un video reconocible.[/aviso]")
-        return None
-
-    final_path = dest_dir / video_path.name
-    if video_path != final_path:
-        video_path.rename(final_path)
-    try:
-        video_path.parent.rmdir()
-    except OSError:
-        pass
-    return final_path
+    return series_download.extract_and_flatten(service, stem, dest_dir, TerminalUI())
 
 
 def download_and_extract_episode(
     service: DownloadService, media: Media, urls: list[str], dest_dir: Path, stem: str
 ) -> Path | None:
-    """Baja uno o mas links de un unico episodio y lo deja extraido/organizado.
-
-    Con su propia barra de progreso (una por episodio, no compartida con
-    otros items del lote). A diferencia del camino de pelicula
-    (`DownloadService.extract_and_organize`, que deja el video dentro de su
-    propia subcarpeta), aca se aplana un nivel (`extract_and_flatten`)
-    porque un episodio no tiene subcarpeta propia — termina directo en
-    `dest_dir` (la carpeta de la temporada). Usado tanto por
-    `_download_episodes_batch` (episodio scrapeado de un provider) como por
-    `cli/links.py` (episodio insertado a mano).
+    """Baja y extrae un episodio, con la interfaz de la terminal (ver `series_download`).
 
     Args:
-        service: Servicio con el que bajar/extraer.
-        media: Media al que pertenecen `urls` (usado por `download_parts`
-            para nombrar la descarga si hace falta).
-        urls: Uno o mas links (partes) de este unico episodio.
-        dest_dir: Carpeta de la temporada donde debe quedar el video.
-        stem: Nombre de archivo (sin extension) del episodio.
+        service: Servicio de descargas.
+        media: Media al que pertenecen los links.
+        urls: Links (partes) del episodio.
+        dest_dir: Carpeta de la temporada.
+        stem: Nombre del archivo final.
 
     Returns:
-        La ruta final del video, o None si se salteo (link caido y el
-        usuario declino reintentar) o no se encontro un video reconocible.
+        El video, o None si se salteo.
     """
-    completed: dict[int, Path] = {}
-    with download_tracker().begin(replace(media, title=stem), "", urls, dest_dir) as job:
+    return series_download.download_and_extract_episode(
+        service, media, urls, dest_dir, stem, TerminalUI(), download_tracker()
+    )
 
-        def try_download_parts() -> list[Path]:
-            with prompts.progress_bar() as progress:
-                return service.download_parts(
-                    media,
-                    urls,
-                    dest_dir,
-                    folder_name=stem,
-                    progress_factory=job.wrap_factory(part_progress_factory(progress)),
-                    completed=completed,
-                )
 
-        result = run_with_retry(try_download_parts, description=stem, on_error=job.note)
-        if result is None:
-            job.gave_up()
-            prompts.console.print(f"[aviso]{escape(stem)}: se salta.[/aviso]")
-            return None
+def _series_downloader(provider: SourceProvider, series: Media, fetch_bytes: FetchBytes | None) -> SeriesDownloader:
+    return SeriesDownloader(provider, series, TerminalUI(fetch_bytes), download_tracker(), get_settings().series_dir)
 
-        job.extracting()
-        with prompts.console.status("[info]Descomprimiendo…[/info]"):
-            final_path = extract_and_flatten(service, stem, dest_dir)
 
-        if final_path:
-            job.complete(final_path)
-            prompts.console.print(f"[exito]✔ Listo:[/exito] {escape(str(final_path))}")
-        else:
-            job.failed("no se pudo descomprimir o no apareció un video reconocible")
-        return final_path
+def _download_season_packs_batch(provider: SeriesProvider, series: Media, seasons: list[int]) -> None:
+    """Baja uno o mas packs de temporada (confirma si son varios; Ctrl+C corta prolijo)."""
+    if len(seasons) > 1 and not prompts.confirm_batch_download(len(seasons), unit="temporadas"):
+        return
+    try:
+        _series_downloader(provider, series, None).season_packs(seasons)
+    except KeyboardInterrupt:
+        prompts.console.print(
+            "\n[aviso]Descarga interrumpida. Lo que ya se bajó queda guardado: "
+            "vuelve a elegir lo mismo para seguir donde quedaste.[/aviso]"
+        )
+
+
+def _download_episodes_batch(
+    provider: SourceProvider, series: Media, episodes: list[Media], fetch_bytes: FetchBytes | None
+) -> None:
+    """Baja uno o mas episodios sueltos (confirma si son varios; Ctrl+C corta prolijo)."""
+    if len(episodes) > 1 and not prompts.confirm_batch_download(len(episodes)):
+        return
+    try:
+        _series_downloader(provider, series, fetch_bytes).episodes(episodes)
+    except KeyboardInterrupt:
+        prompts.console.print(
+            "\n[aviso]Descarga interrumpida. Lo que ya se bajó queda guardado: "
+            "vuelve a elegir lo mismo para seguir donde quedaste.[/aviso]"
+        )
 
 
 def run_download_flow(provider: SourceProvider, media: Media) -> None:
@@ -564,307 +509,6 @@ def _download_series(provider: SourceProvider, series: Media, fetch_bytes: Fetch
         return
 
     _download_episodes_batch(provider, series, episodes, fetch_bytes)
-
-
-def _download_season_packs_batch(provider: SeriesProvider, series: Media, seasons: list[int]) -> None:
-    """Descarga uno o mas packs de temporada completa.
-
-    Descarga uno atras del otro sin volver a preguntar nada salvo, cuando
-    hay mas de uno, si arrancar. El ad-locker exige un Turnstile fresco por
-    pagina, asi que el paso manual (abrir navegador, pegar links) sigue
-    siendo por temporada — pero la pagina resultante lista un .rar
-    independiente por episodio, no un unico archivo partido en volumenes,
-    asi que cada uno se baja y se extrae por separado (ver el comentario mas
-    abajo) y terminan en
-    `<series_dir>/<Serie>/Season NN/<Serie> - SxxEyy.ext` — el mismo lugar
-    donde caeria un episodio bajado suelto. Una temporada ya completa (todos
-    sus episodios ya bajados en una corrida anterior) se salta *antes* de
-    abrir el navegador — ver el chequeo contra `provider.get_episodes` mas
-    abajo; una temporada a medias sigue abriendo el navegador una vez (no
-    hay forma de evitarlo, el Turnstile es por pagina) pero salta los
-    episodios individuales ya hechos dentro de ese loop. Un Ctrl+C corta
-    prolijo en vez de propagarse.
-
-    Args:
-        provider: Provider que resolvio `series`.
-        series: Media de la ficha de la serie.
-        seasons: Numeros de temporada a descargar, en orden.
-    """
-    try:
-        _download_season_packs_batch_body(provider, series, seasons)
-    except KeyboardInterrupt:
-        prompts.console.print(
-            "\n[aviso]Descarga interrumpida. Lo que ya se bajó queda guardado: "
-            "vuelve a elegir lo mismo para seguir donde quedaste.[/aviso]"
-        )
-
-
-def _download_season_packs_batch_body(provider: SeriesProvider, series: Media, seasons: list[int]) -> None:
-    """Cuerpo de `_download_season_packs_batch`, separado para envolverlo en un try/except Ctrl+C."""
-    if len(seasons) > 1 and not prompts.confirm_batch_download(len(seasons), unit="temporadas"):
-        return
-
-    settings = get_settings()
-    service = DownloadService()
-    series_dir = settings.series_dir / sanitize_filename(series.title)
-    preferred_host: str | None = None
-
-    # No hay forma de saber si una temporada ya esta completa sin conocer
-    # cuantos episodios tiene — get_episodes es un scrape normal (no pasa
-    # por el ad-locker/Cloudflare), asi que se puede pedir una sola vez acá
-    # y comparar contra el disco antes de abrir el navegador por nada.
-    episodes_by_season = group_episodes_by_season(provider.get_episodes(series))
-
-    for index, season_number in enumerate(seasons, start=1):
-        season_media = Media(
-            id=f"{series.id}:season-{season_number}",
-            title=f"{series.title} - Temporada {season_number}",
-            kind=MediaKind.SERIES,
-            source=series.source,
-            page_url=series.page_url,
-        )
-        if len(seasons) > 1:
-            prompts.console.rule(f"Temporada {index}/{len(seasons)}: {season_media.title}")
-
-        folder_name = season_folder_name(season_number)
-        season_dir = series_dir / folder_name
-
-        expected_episodes = episodes_by_season.get(season_number, [])
-        if expected_episodes and all(
-            service.already_downloaded(season_dir, service.resolve_episode_stem(series.title, episode.title))
-            for episode in expected_episodes
-        ):
-            prompts.console.print(
-                f"[pista]Temporada {season_number}: ya completa ({len(expected_episodes)} episodios), se salta.[/pista]"
-            )
-            continue
-
-        options = provider.get_season_download_options(series, season_number)
-        if not options:
-            prompts.console.print("[aviso]Sin opciones de descarga, se salta.[/aviso]")
-            continue
-
-        option = None
-        if preferred_host:
-            option = next((o for o in options if prompts.option_host(o) == preferred_host), None)
-        if option is None:
-            option = prompts.choose_option(options)
-        if option is None:
-            prompts.console.print(f"[aviso]Temporada {season_number}: se salta.[/aviso]")
-            continue
-        preferred_host = prompts.option_host(option)
-
-        if not option.opens_externally:
-            if option.extension and (series_dir / f"{folder_name}{option.extension}").exists():
-                prompts.console.print(f"[pista]Temporada {season_number}: ya descargada, se salta.[/pista]")
-                continue
-
-            with download_tracker().begin(season_media, option.label, [option.url], series_dir) as job:
-
-                def try_download_season(
-                    _option: DownloadOption = option,
-                    _season_media: Media = season_media,
-                    _folder_name: str = folder_name,
-                    _job: TrackedDownload = job,
-                ) -> Path | None:
-                    with prompts.progress_bar() as progress:
-                        on_progress = _job.wrap_callback(progress_callback(progress, _folder_name))
-                        return service.download(
-                            _season_media, _option, series_dir, filename_stem=_folder_name, on_progress=on_progress
-                        )
-
-                dest_path = run_with_retry(
-                    try_download_season, description=f"la temporada {season_number}", on_error=job.note
-                )
-                if dest_path is None:
-                    job.gave_up()
-                    prompts.console.print(f"[aviso]Temporada {season_number}: se salta.[/aviso]")
-                    continue
-                job.complete(dest_path)
-                prompts.console.print(f"[exito]✔ Guardado en[/exito] {escape(str(dest_path))}")
-            continue
-
-        urls = _try_resolve_without_browser(provider, option)
-        if urls is None:
-            urls = _collect_links_via_browser(service, season_media, option, series_dir)
-            if not urls:
-                continue
-        else:
-            prompts.console.print("[pista]Link directo de Mediafire: no hace falta el navegador.[/pista]")
-
-        # Un pack de temporada en zona-leros no es un unico archivo partido en
-        # volumenes (a diferencia de una pelicula con >1 link): la pagina del
-        # ad-locker lista un .rar independiente y completo por episodio. Tratarlas
-        # como partes de un mismo unrar (como con una pelicula) hace que unrar
-        # extraiga solo el primer episodio y de por exitosa la extraccion, asi que
-        # el resto de los .rar se borran sin haberse extraido nunca — cada url se
-        # baja y se extrae por separado en vez de eso.
-        with prompts.progress_bar() as progress:
-            for url_index, url in enumerate(urls, start=1):
-                code = _parse_code_from_url(url)
-                episode_number = code[1] if code else url_index
-                stem = sanitize_filename(f"{series.title} - S{season_number:02d}E{episode_number:02d}")
-
-                if service.already_downloaded(season_dir, stem):
-                    prompts.console.print(f"[pista]{escape(stem)}: ya descargado, se salta.[/pista]")
-                    continue
-
-                with download_tracker().begin(
-                    replace(season_media, title=stem), option.label, [url], season_dir
-                ) as job:
-
-                    def try_download_episode_part(
-                        _url: str = url,
-                        _url_index: int = url_index,
-                        _stem: str = stem,
-                        _season_media: Media = season_media,
-                        _season_dir: Path = season_dir,
-                        _urls: list[str] = urls,
-                        _job: TrackedDownload = job,
-                    ) -> list[Path]:
-                        on_progress = progress_callback(progress, f"Episodio {_url_index}/{len(_urls)}")
-                        return service.download_parts(
-                            _season_media,
-                            [_url],
-                            _season_dir,
-                            folder_name=_stem,
-                            progress_factory=_job.wrap_factory(_fixed_progress_factory(on_progress)),
-                        )
-
-                    result = run_with_retry(
-                        try_download_episode_part, description=stem, progress=progress, on_error=job.note
-                    )
-                    if result is None:
-                        job.gave_up()
-                        prompts.console.print(f"[aviso]{escape(stem)}: se salta.[/aviso]")
-                        continue
-
-                    job.extracting()
-                    final_path = extract_and_flatten(service, stem, season_dir)
-                    if final_path:
-                        job.complete(final_path)
-                        prompts.console.print(f"[exito]✔ Listo:[/exito] {escape(str(final_path))}")
-                    else:
-                        job.failed("no se pudo descomprimir o no apareció un video reconocible")
-
-
-def _download_episodes_batch(
-    provider: SourceProvider, series: Media, episodes: list[Media], fetch_bytes: FetchBytes | None
-) -> None:
-    """Descarga uno o mas episodios sueltos.
-
-    Descarga uno atras del otro, sin volver a preguntar el modo en cada uno
-    (salvo, cuando hay mas de uno, confirmar una vez si arrancar). El
-    ad-locker exige un Turnstile fresco por pagina, asi que el paso manual
-    (abrir navegador, pegar links) no se puede evitar por episodio — esto
-    automatiza todo lo demas y deja los videos organizados en
-    `<series_dir>/<Serie>/Season NN/<Serie> - SxxEyy.ext`, reusando el
-    preferido de servidor (MEGA/MEDIAFIRE) elegido en el primer episodio
-    para el resto, cuando este disponible. Tambien es el camino que usa un
-    episodio suelto elegido a mano (lote de uno), asi que un episodio
-    siempre termina en el mismo lugar sin importar si se pidio uno solo o
-    todos de una. Los episodios ya bajados en una corrida anterior se saltan
-    solos (sin siquiera resolver su ficha completa), y un Ctrl+C corta
-    prolijo en vez de propagarse.
-
-    Args:
-        provider: Provider que resolvio `series`/`episodes`.
-        series: Media de la ficha de la serie a la que pertenecen.
-        episodes: Episodios a descargar (se ordenan por codigo SxE antes de
-            arrancar).
-        fetch_bytes: Callback para bajar portadas (ver `run_download_flow`).
-    """
-    try:
-        _download_episodes_batch_body(provider, series, episodes, fetch_bytes)
-    except KeyboardInterrupt:
-        prompts.console.print(
-            "\n[aviso]Descarga interrumpida. Lo que ya se bajó queda guardado: "
-            "vuelve a elegir lo mismo para seguir donde quedaste.[/aviso]"
-        )
-
-
-def _download_episodes_batch_body(
-    provider: SourceProvider, series: Media, episodes: list[Media], fetch_bytes: FetchBytes | None
-) -> None:
-    """Cuerpo de `_download_episodes_batch`, separado para envolverlo en un try/except Ctrl+C."""
-    episodes = sorted(episodes, key=lambda e: parse_episode_code(e.title) or (0, 0))
-
-    if len(episodes) > 1 and not prompts.confirm_batch_download(len(episodes)):
-        return
-
-    settings = get_settings()
-    service = DownloadService()
-    preferred_host: str | None = None
-
-    for index, stub in enumerate(episodes, start=1):
-        # El stem/carpeta de un episodio solo dependen de su titulo, ya
-        # disponible en el stub liviano (mismo titulo que usa
-        # group_episodes_by_season para agrupar) — chequear si ya esta
-        # bajado antes de resolver la ficha completa evita, ademas de la
-        # descarga, el viaje de red/Cloudflare de un episodio ya hecho.
-        stem = service.resolve_episode_stem(series.title, stub.title)
-        season_dir = service.resolve_season_dir(series.title, stub.title, settings.series_dir)
-        if service.already_downloaded(season_dir, stem):
-            prompts.console.print(f"[pista]{escape(stem)}: ya descargado, se salta.[/pista]")
-            continue
-
-        episode = provider.get_media(stub.id)
-        if len(episodes) > 1:
-            prompts.console.rule(f"Episodio {index}/{len(episodes)}: {episode.title}")
-        prompts.show_cover(episode, fetch_bytes=fetch_bytes, landscape=True)
-
-        options = provider.get_download_options(episode)
-        if not options:
-            prompts.console.print("[aviso]Sin opciones de descarga, se salta.[/aviso]")
-            continue
-
-        option = None
-        if preferred_host:
-            option = next((o for o in options if prompts.option_host(o) == preferred_host), None)
-        if option is None:
-            option = prompts.choose_option(options)
-        if option is None:
-            prompts.console.print(f"[aviso]{escape(episode.title)}: se salta.[/aviso]")
-            continue
-        preferred_host = prompts.option_host(option)
-
-        stem = service.resolve_episode_stem(series.title, episode.title)
-        season_dir = service.resolve_season_dir(series.title, episode.title, settings.series_dir)
-
-        if not option.opens_externally:
-            with download_tracker().begin(replace(episode, title=stem), option.label, [option.url], season_dir) as job:
-
-                def try_download(
-                    _option: DownloadOption = option,
-                    _episode: Media = episode,
-                    _season_dir: Path = season_dir,
-                    _stem: str = stem,
-                    _job: TrackedDownload = job,
-                ) -> Path | None:
-                    with prompts.progress_bar() as progress:
-                        on_progress = _job.wrap_callback(progress_callback(progress, _stem))
-                        return service.download(
-                            _episode, _option, _season_dir, filename_stem=_stem, on_progress=on_progress
-                        )
-
-                dest_path = run_with_retry(try_download, description=episode.title, on_error=job.note)
-                if dest_path is None:
-                    job.gave_up()
-                    prompts.console.print(f"[aviso]{escape(episode.title)}: se salta.[/aviso]")
-                    continue
-                job.complete(dest_path)
-                prompts.console.print(f"[exito]✔ Guardado en[/exito] {escape(str(dest_path))}")
-            continue
-
-        urls = _try_resolve_without_browser(provider, option)
-        if urls is None:
-            urls = _collect_links_via_browser(service, episode, option, season_dir)
-            if not urls:
-                continue
-        else:
-            prompts.console.print("[pista]Link directo de Mediafire: no hace falta el navegador.[/pista]")
-
-        download_and_extract_episode(service, episode, urls, season_dir, stem)
 
 
 @app.command(
