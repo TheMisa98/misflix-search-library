@@ -1,8 +1,16 @@
+import time
+
 import pytest
 import typer
 
 from misflix.cli import download
-from misflix.cli.download import _download, _parse_code_from_url, _try_resolve_without_browser, run_with_retry
+from misflix.cli.download import (
+    _collect_links_via_browser,
+    _download,
+    _parse_code_from_url,
+    _try_resolve_without_browser,
+    run_with_retry,
+)
 from misflix.core.models import DownloadOption, Media, MediaKind
 from misflix.infra.downloader import DownloadError
 
@@ -158,3 +166,87 @@ def test_run_with_retry_pauses_and_resumes_a_shared_progress_bar(monkeypatch):
     run_with_retry(action, description="X", progress=FakeProgress())
 
     assert events == ["stop", "start"]
+
+
+class ExplodingHttpClient:
+    def try_get(self, url: str) -> FakeResponse | None:
+        raise AssertionError("no deberia probar la url")
+
+
+def test_try_resolve_without_browser_returns_a_decoded_mediafire_link_without_probing():
+    option = DownloadOption(
+        label="MEDIAFIRE", url="https://www.mediafire.com/file/abc/ep.rar/file", opens_externally=True
+    )
+
+    assert _try_resolve_without_browser(FakeProvider(http=ExplodingHttpClient()), option) == [
+        "https://www.mediafire.com/file/abc/ep.rar/file"
+    ]
+
+
+def test_try_resolve_without_browser_skips_the_probe_for_a_zpaste_paste():
+    option = DownloadOption(label="MEDIAFIRE", url="https://zpaste.net/p/abc12", opens_externally=True)
+
+    assert _try_resolve_without_browser(FakeProvider(http=ExplodingHttpClient()), option) is None
+
+
+class FakeBrowserService:
+    def __init__(self, cached_links: list[str]):
+        self.opened: list[str] = []
+        self.cache_queries: list[tuple[str, float]] = []
+        self._cached_links = cached_links
+
+    def download(self, media, option, dest_dir, filename_stem=None, on_progress=None):
+        self.opened.append(option.url)
+        return None
+
+    def links_from_browser_cache(self, page_url: str, since: float) -> list[str]:
+        self.cache_queries.append((page_url, since))
+        return self._cached_links
+
+
+ZPASTE_OPTION = DownloadOption(label="MEDIAFIRE", url="https://zpaste.net/p/abc12", opens_externally=True)
+CACHED_LINKS = [
+    "https://www.mediafire.com/file/a/x.part1.rar/file",
+    "https://www.mediafire.com/file/b/x.part2.rar/file",
+]
+
+
+def test_collect_links_via_browser_takes_zpaste_links_from_the_browser_cache(monkeypatch, tmp_path):
+    service = FakeBrowserService(CACHED_LINKS)
+    monkeypatch.setattr(download.prompts, "wait_for_browser_links", lambda check: check())
+    monkeypatch.setattr(
+        download.prompts, "collect_direct_links", lambda: pytest.fail("no deberia pedir los links a mano")
+    )
+    before = time.time()
+
+    urls = _collect_links_via_browser(service, _make_media(MediaKind.MOVIE), ZPASTE_OPTION, tmp_path)
+
+    assert urls == CACHED_LINKS
+    assert service.opened == ["https://zpaste.net/p/abc12"]
+    [(page_url, since)] = service.cache_queries
+    assert page_url == "https://zpaste.net/p/abc12"
+    assert before <= since <= time.time()
+
+
+def test_collect_links_via_browser_falls_back_to_pasting_when_nothing_is_detected(monkeypatch, tmp_path):
+    service = FakeBrowserService([])
+    monkeypatch.setattr(download.prompts, "wait_for_browser_links", lambda check: None)
+    monkeypatch.setattr(download.prompts, "collect_direct_links", lambda: ["https://example.com/pegado"])
+
+    urls = _collect_links_via_browser(service, _make_media(MediaKind.MOVIE), ZPASTE_OPTION, tmp_path)
+
+    assert urls == ["https://example.com/pegado"]
+
+
+def test_collect_links_via_browser_asks_to_paste_directly_for_other_sites(monkeypatch, tmp_path):
+    service = FakeBrowserService(CACHED_LINKS)
+    option = DownloadOption(label="MEGA", url="https://anomizador.zona-leros.com/l?hs=aaa", opens_externally=True)
+    monkeypatch.setattr(
+        download.prompts, "wait_for_browser_links", lambda check: pytest.fail("no deberia esperar la cache")
+    )
+    monkeypatch.setattr(download.prompts, "collect_direct_links", lambda: ["https://example.com/pegado"])
+
+    urls = _collect_links_via_browser(service, _make_media(MediaKind.MOVIE), option, tmp_path)
+
+    assert urls == ["https://example.com/pegado"]
+    assert service.opened == ["https://anomizador.zona-leros.com/l?hs=aaa"]

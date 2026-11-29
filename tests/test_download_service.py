@@ -419,3 +419,58 @@ def test_already_downloaded_returns_none_when_nothing_is_there(tmp_path):
     service = DownloadService(downloader=FakeDownloader())
 
     assert service.already_downloaded(tmp_path, "Breaking Bad - S05E01") is None
+
+
+ZPASTE_FIXTURES = Path(__file__).parent / "fixtures" / "zpaste"
+
+
+def test_links_from_browser_cache_reads_the_unlocked_paste(monkeypatch):
+    from misflix.core.services import download_service
+    from misflix.infra.browser_cache import CachedResponse
+
+    url = "https://zpaste.net/p/abc12"
+    queries = []
+
+    def fake_find(page_url: str, since: float) -> list[CachedResponse]:
+        queries.append((page_url, since))
+        return [
+            CachedResponse(url, "POST", (ZPASTE_FIXTURES / "locked.html").read_bytes(), modified_at=2.0),
+            CachedResponse(url, "POST", (ZPASTE_FIXTURES / "unlocked.html").read_bytes(), modified_at=1.0),
+        ]
+
+    monkeypatch.setattr(download_service, "find_cached_responses", fake_find)
+
+    links = DownloadService(downloader=FakeDownloader()).links_from_browser_cache(url, since=123.0)
+
+    assert links == [
+        "https://www.mediafire.com/file/aaa111/PELPRUEBA_ZL.part1.rar/file",
+        "https://www.mediafire.com/file/bbb222/PELPRUEBA_ZL.part2.rar/file",
+        "https://www.mediafire.com/file/ccc333/PELPRUEBA_ZL.part3.rar/file",
+    ]
+    assert queries == [(url, 123.0)]
+
+
+def test_links_from_browser_cache_is_empty_while_the_paste_is_still_locked(monkeypatch):
+    from misflix.core.services import download_service
+    from misflix.infra.browser_cache import CachedResponse
+
+    locked = (ZPASTE_FIXTURES / "locked.html").read_bytes()
+    monkeypatch.setattr(
+        download_service,
+        "find_cached_responses",
+        lambda page_url, since: [CachedResponse(page_url, "GET", locked, modified_at=1.0)],
+    )
+
+    assert DownloadService(downloader=FakeDownloader()).links_from_browser_cache("https://zpaste.net/p/abc12", 0) == []
+
+
+def test_links_from_browser_cache_ignores_urls_that_are_not_zpaste(monkeypatch):
+    from misflix.core.services import download_service
+
+    def fail(page_url: str, since: float) -> list:
+        raise AssertionError("no deberia leer la cache del navegador")
+
+    monkeypatch.setattr(download_service, "find_cached_responses", fail)
+
+    service = DownloadService(downloader=FakeDownloader())
+    assert service.links_from_browser_cache("https://www.mediafire.com/file/abc/x.rar/file", 0) == []

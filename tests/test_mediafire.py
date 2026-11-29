@@ -77,3 +77,31 @@ def test_resolve_direct_url_raises_mediafire_error_on_connection_failure(monkeyp
 
     with pytest.raises(mediafire.MediaFireResolveError):
         mediafire.resolve_direct_url("https://www.mediafire.com/file/abc/movie.rar/file")
+
+
+def test_resolve_direct_url_falls_back_to_cloudflare_client_on_challenge(monkeypatch):
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(403, headers={"cf-mitigated": "challenge"}, text="Just a moment...")
+
+    original_client = httpx.Client
+    monkeypatch.setattr(
+        httpx,
+        "Client",
+        lambda **kwargs: original_client(transport=httpx.MockTransport(handler), **kwargs),
+    )
+
+    class FakeCloudflareClient:
+        def __init__(self, domain):
+            assert domain == "mediafire.com"
+
+        def get(self, url):
+            class R:
+                text = '<a id="downloadButton" href="https://download1.mediafire.com/x/movie.part3.rar">D</a>'
+
+            return R()
+
+    monkeypatch.setattr(mediafire, "CloudflareHttpClient", FakeCloudflareClient)
+
+    direct_url = mediafire.resolve_direct_url("https://www.mediafire.com/file/abc/movie.part3.rar/file")
+
+    assert direct_url == "https://download1.mediafire.com/x/movie.part3.rar"

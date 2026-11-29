@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from misflix.core.models import DownloadOption
+from misflix.ui import prompts
 from misflix.ui.prompts import _format_size, _parse_pasted_links, option_host
 
 
@@ -86,3 +87,34 @@ def test_parse_pasted_links_puts_links_without_part_number_last_in_paste_order()
 
 def test_parse_pasted_links_returns_empty_list_when_nothing_matches():
     assert _parse_pasted_links(["no hay ningun link aca"]) == []
+
+
+PART1 = "https://www.mediafire.com/file/a/x.part1.rar/file"
+PART2 = "https://www.mediafire.com/file/b/x.part2.rar/file"
+
+
+def test_wait_for_browser_links_returns_the_links_once_check_finds_them(monkeypatch):
+    results = iter([[], [], [PART1, PART2]])
+    monkeypatch.setattr(prompts, "_wait_for_line", lambda timeout: None)
+
+    assert prompts.wait_for_browser_links(lambda: next(results), timeout=5, poll_interval=0) == [PART1, PART2]
+
+
+def test_wait_for_browser_links_gives_up_after_the_timeout(monkeypatch):
+    monkeypatch.setattr(prompts, "_wait_for_line", lambda timeout: None)
+
+    assert prompts.wait_for_browser_links(lambda: [], timeout=0, poll_interval=0) is None
+
+
+def test_wait_for_browser_links_returns_none_when_the_user_just_presses_enter(monkeypatch):
+    monkeypatch.setattr(prompts, "_wait_for_line", lambda timeout: "\n")
+    monkeypatch.setattr(prompts, "_drain_buffered_lines", lambda: [])
+
+    assert prompts.wait_for_browser_links(lambda: [], timeout=5, poll_interval=0) is None
+
+
+def test_wait_for_browser_links_takes_links_pasted_while_waiting(monkeypatch):
+    monkeypatch.setattr(prompts, "_wait_for_line", lambda timeout: f"\x1b[200~{PART2}\n")
+    monkeypatch.setattr(prompts, "_drain_buffered_lines", lambda: [f"{PART1}\x1b[201~\n"])
+
+    assert prompts.wait_for_browser_links(lambda: [], timeout=5, poll_interval=0) == [PART1, PART2]

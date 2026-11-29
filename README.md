@@ -123,8 +123,8 @@ muestran):
 
 Los dos modos "en lote de mas de uno" (varias temporadas con pack, o varios episodios
 sueltos) por lo general no eliminan el paso manual del navegador — cada pagina exige un
-Turnstile nuevo, asi que hay que resolverlo y pegar los links por cada elemento — pero
-evitan relanzar el comando y reelegir todo a mano: preguntan una sola vez si arrancar,
+Turnstile nuevo, asi que hay que resolverlo por cada elemento (los links los toma
+misflix solo, ver abajo) — pero evitan relanzar el comando y reelegir todo a mano: preguntan una sola vez si arrancar,
 reusan el mismo servidor (MEGA/MEDIAFIRE) elegido para el primer elemento en los
 siguientes cuando esta disponible, y siguen con el resto si uno falla o se salta en vez
 de abortar todo. Elegir una sola temporada o un solo episodio usa exactamente el mismo
@@ -132,15 +132,18 @@ codigo (un "lote de uno"), asi que el resultado en disco es identico sin importa
 de los caminos se uso.
 
 **Sin navegador cuando se puede evitar:** todo boton MEGA/MEDIAFIRE de zona-leros pasa
-por su ad-locker (`anomizador.zona-leros.com`) — pero no todos exigen resolver un
-captcha ahi: los de una pelicula si, comprobado, pero los de bastantes episodios
-resultan ser nada mas que una cadena de redirects HTTP derecho a Mediafire, sin ningun
-desafio real de por medio. Por eso, antes de pedirte que abras el navegador, el CLI
-prueba resolver el link solo (un pedido rapido y sin escalar a nada si falla); si
-termina en Mediafire, lo baja directo sin que tengas que tocar nada. Si el link
-realmente necesita el captcha (lo normal para peliculas y packs de temporada, y para
-algunos episodios), sigue pidiendo el paso manual como siempre — este intento previo
-nunca abre una pestaña por su cuenta.
+por su ad-locker (`anomizador.zona-leros.com`), pero ese link trae el destino real
+codificado adentro y misflix lo decodifica sin abrir nada. Si el destino es Mediafire
+(pasa con algunos episodios), lo baja directo sin que tengas que tocar nada. Lo normal
+(peliculas, packs de temporada y la mayoria de los episodios) es que el destino sea un
+paste de zpaste.net, que exige un captcha (Turnstile) en el navegador.
+
+**Sin copiar links:** para un paste de zpaste, misflix te lo abre en el navegador y
+solo tienes que marcar la casilla y darle "Verify & Continue". La respuesta con los
+links queda guardada en la cache del navegador (Zen/Firefox); misflix la lee de ahi y
+sigue solo con la descarga, sin que copies ni pegues nada. Si no los detecta (por
+ejemplo, en una ventana privada, que no guarda cache), presiona Enter y pégalos a mano
+como antes.
 
 La carpeta de cada serie sigue la misma convencion Plex/Kodi que ya usa el resto de la
 biblioteca (`Season NN` en ingles, con 2 digitos, sin importar el idioma del titulo):

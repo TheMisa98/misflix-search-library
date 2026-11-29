@@ -1,4 +1,5 @@
 import re
+import time
 from collections.abc import Callable
 from collections.abc import Set as AbstractSet
 from pathlib import Path
@@ -16,6 +17,7 @@ from misflix.core.services.download_service import (
     ProgressFactory,
     group_episodes_by_season,
     is_mediafire_url,
+    is_zpaste_url,
     parse_episode_code,
     sanitize_filename,
     season_folder_name,
@@ -126,27 +128,32 @@ def _fixed_progress_factory(callback: ProgressCallback) -> ProgressFactory:
 def _try_resolve_without_browser(provider: SourceProvider, option: DownloadOption) -> list[str] | None:
     """Prueba resolver `option.url` sin abrir el navegador.
 
-    El `option.url` de zona-leros SIEMPRE es del ad-locker
-    (`anomizador.zona-leros.com`), nunca un link directo — pero no todos
-    exigen un Turnstile: los de algunos episodios resultan ser solo una
-    cadena de redirects HTTP hasta Mediafire, sin ningun desafio real de por
-    medio (verificado en vivo), mientras que otros (peliculas, y otros
-    episodios) si lo piden. Por eso esto prueba un GET directo antes de
-    comprometerse al paso manual — `CloudflareHttpClient.try_get` no escala
-    a abrir el navegador si sale desafiado, asi que esto nunca dispara el
-    paso manual por su cuenta.
+    zona-leros ya decodifica su ad-locker al armar las opciones (ver
+    `decode_adlocker_url` en `providers/zona_leros.py`), asi que `option.url`
+    suele ser el destino real: si es Mediafire, ya es el link buscado; si es
+    un paste de zpaste, exige un Turnstile en el navegador si o si y no vale
+    la pena probarlo. Solo si quedo otra cosa (ej. un link del ad-locker que
+    no se pudo decodificar) se prueba un GET directo, que a veces es una
+    cadena de redirects hasta Mediafire sin ningun desafio de por medio
+    (verificado en vivo) — `CloudflareHttpClient.try_get` no escala a abrir
+    el navegador si sale desafiado, asi que esto nunca dispara el paso manual
+    por su cuenta.
 
     Args:
         provider: Provider que resolvio `option` (debe tener un atributo
-            `http` con `try_get`; si no, se asume que hace falta el paso
-            manual).
+            `http` con `try_get` para el GET de prueba; si no, se asume que
+            hace falta el paso manual).
         option: Opcion `opens_externally` a intentar resolver.
 
     Returns:
         Una lista de un solo url (el link directo de Mediafire), o None si
-        no se pudo resolver sin navegador (ahi si hace falta el paso manual
-        de siempre).
+        no se pudo resolver sin navegador (ahi si hace falta el navegador).
     """
+    if is_mediafire_url(option.url):
+        return [option.url]
+    if is_zpaste_url(option.url):
+        return None
+
     http = getattr(provider, "http", None)
     try_get = getattr(http, "try_get", None)
     if try_get is None:
@@ -158,6 +165,38 @@ def _try_resolve_without_browser(provider: SourceProvider, option: DownloadOptio
 
     final_url = str(response.url)
     return [final_url] if is_mediafire_url(final_url) else None
+
+
+def _collect_links_via_browser(
+    service: DownloadService, media: Media, option: DownloadOption, dest_dir: Path
+) -> list[str]:
+    """Abre `option` en el navegador y consigue los links que deja al resolverla.
+
+    Si `option.url` es un paste de zpaste (el destino del ad-locker de
+    zona-leros), los links se toman solos de la cache del navegador apenas el
+    usuario completa la verificacion, sin copiarlos (ver
+    `DownloadService.links_from_browser_cache`). Si no aparecen (otro sitio,
+    el navegador no guardo la respuesta, o el usuario prefiere pegarlos), cae
+    al paso manual de siempre.
+
+    Args:
+        service: Servicio de descargas.
+        media: Media al que pertenece la opcion.
+        option: Opcion `opens_externally` a resolver.
+        dest_dir: Carpeta destino (`DownloadService.download` la pide, aunque
+            para una opcion que se abre en el navegador no escribe nada).
+
+    Returns:
+        Los links, o vacio si el usuario cancelo el paso manual.
+    """
+    opened_at = time.time()
+    service.download(media, option, dest_dir)
+
+    if is_zpaste_url(option.url):
+        urls = prompts.wait_for_browser_links(lambda: service.links_from_browser_cache(option.url, opened_at))
+        if urls:
+            return urls
+    return prompts.collect_direct_links()
 
 
 _URL_EPISODE_CODE_RE = re.compile(r"[Ss](\d{1,2})[Ee](\d{1,2})")
@@ -327,9 +366,7 @@ def _run_download_flow(provider: SourceProvider, media: Media) -> None:
         if urls is None:
             if not prompts.confirm_open_externally(media, option):
                 return
-            service.download(media, option, dest_dir)
-
-            urls = prompts.collect_direct_links()
+            urls = _collect_links_via_browser(service, media, option, dest_dir)
             if not urls:
                 return
         else:
@@ -549,9 +586,7 @@ def _download_season_packs_batch_body(provider: SeriesProvider, series: Media, s
 
         urls = _try_resolve_without_browser(provider, option)
         if urls is None:
-            service.download(season_media, option, series_dir)
-
-            urls = prompts.collect_direct_links()
+            urls = _collect_links_via_browser(service, season_media, option, series_dir)
             if not urls:
                 continue
         else:
@@ -704,9 +739,7 @@ def _download_episodes_batch_body(
 
         urls = _try_resolve_without_browser(provider, option)
         if urls is None:
-            service.download(episode, option, season_dir)
-
-            urls = prompts.collect_direct_links()
+            urls = _collect_links_via_browser(service, episode, option, season_dir)
             if not urls:
                 continue
         else:

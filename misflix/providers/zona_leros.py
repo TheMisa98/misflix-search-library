@@ -1,7 +1,10 @@
 from __future__ import annotations
 
+import base64
+import binascii
 import re
-from urllib.parse import quote
+import string
+from urllib.parse import quote, unquote, urlsplit
 
 from bs4 import BeautifulSoup
 from bs4.element import Tag
@@ -21,6 +24,11 @@ _SIZE_RE = re.compile(r"([\d.]+)\s*(GB|MB|KB)", re.IGNORECASE)
 _SIZE_MULTIPLIERS = {"KB": 1024, "MB": 1024**2, "GB": 1024**3}
 _DETAIL_TITLE_SUFFIX_RE = re.compile(r"\s+online\s*hd$", re.IGNORECASE)
 _SEASON_CAPI_RE = re.compile(r"(\d+)x")
+
+_ADLOCKER_HOST = "anomizador.zona-leros.com"
+_ADLOCKER_PARAM_RE = re.compile(r"(?:^|&)hs=([^&]+)")
+_LOWER, _UPPER = string.ascii_lowercase, string.ascii_uppercase
+_ROT13 = str.maketrans(_LOWER + _UPPER, _LOWER[13:] + _LOWER[:13] + _UPPER[13:] + _UPPER[:13])
 
 _SERIES_ID_PREFIX = "series:"
 _EPISODE_ID_PREFIX = "episode:"
@@ -211,7 +219,7 @@ class ZonaLerosProvider(StaticProvider):
             host = link.get_text(strip=True)
             if host.upper() not in _ALLOWED_HOSTS:
                 continue
-            options.append(DownloadOption(label=host.upper(), url=attr(link, "href"), opens_externally=True))
+            options.append(DownloadOption(label=host.upper(), url=_download_url(link), opens_externally=True))
         return options
 
     def get_download_options(self, media: Media) -> list[DownloadOption]:
@@ -270,7 +278,7 @@ def _movie_download_options(soup: BeautifulSoup) -> list[DownloadOption]:
             options.append(
                 DownloadOption(
                     label=label,
-                    url=attr(link, "href"),
+                    url=_download_url(link),
                     size_bytes=size_bytes,
                     extension=extension,
                     opens_externally=True,
@@ -312,13 +320,63 @@ def _episode_download_options(soup: BeautifulSoup) -> list[DownloadOption]:
         options.append(
             DownloadOption(
                 label=label,
-                url=attr(link, "href"),
+                url=_download_url(link),
                 size_bytes=_parse_size_bytes(cells[1].get_text(strip=True)),
                 extension=None,
                 opens_externally=True,
             )
         )
     return options
+
+
+def decode_adlocker_url(url: str) -> str | None:
+    """Destino real de un link del ad-locker de zona-leros, sin pedirle nada a la red.
+
+    El ad-locker (`anomizador.zona-leros.com/l?hs=...`) no protege el destino:
+    `hs` es la url destino con percent-encoding, pasada a base64 y despues a
+    ROT13. Verificado en vivo (2026-11-29): los 33 links del ad-locker que
+    habia en el historial del navegador se decodificaron asi — 31 llevaban a
+    un paste de zpaste.net y 2 directo a Mediafire. Decodificarlo evita abrir
+    la pagina del ad-locker (que es de zona-leros y cae junto con el sitio).
+
+    Args:
+        url: Link de descarga tal como lo trae la ficha.
+
+    Returns:
+        La url destino, o None si `url` no es del ad-locker o `hs` no se
+        pudo decodificar a una url http(s).
+    """
+    parts = urlsplit(url)
+    if parts.netloc.lower() != _ADLOCKER_HOST:
+        return None
+    match = _ADLOCKER_PARAM_RE.search(parts.query)
+    if not match:
+        return None
+
+    encoded = unquote(match.group(1)).translate(_ROT13)
+    try:
+        decoded = base64.b64decode(encoded + "=" * (-len(encoded) % 4), validate=True).decode("utf-8")
+    except binascii.Error, UnicodeDecodeError:
+        return None
+
+    target = unquote(decoded)
+    target_parts = urlsplit(target)
+    return target if target_parts.scheme in ("http", "https") and target_parts.netloc else None
+
+
+def _download_url(link: Tag) -> str:
+    """Url de descarga de un boton, ya sin pasar por el ad-locker si se puede.
+
+    Args:
+        link: Boton de descarga (`a[href]`) de la ficha.
+
+    Returns:
+        El destino real del ad-locker (ver `decode_adlocker_url`), o el
+        `href` tal cual si no es un link del ad-locker o no se pudo
+        decodificar.
+    """
+    href = attr(link, "href")
+    return decode_adlocker_url(href) or href
 
 
 def _season_download_blocks(soup: BeautifulSoup) -> dict[int, list[Tag]]:
