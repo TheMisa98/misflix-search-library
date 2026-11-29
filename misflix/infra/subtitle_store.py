@@ -169,6 +169,27 @@ class ActionRecord:
     detail: str
 
 
+@dataclass(frozen=True)
+class AttemptRecord:
+    """Un candidato de subtitulo probado para un video.
+
+    Attributes:
+        source: Provider del candidato ("subdivx").
+        candidate_id: Id del candidato en el provider.
+        verdict: Veredicto de la verificacion (ver `SyncVerdict`) o motivo de descarte.
+        score: Puntaje de la verificacion, si la hubo.
+        tried_at: Cuando se probo (ISO, UTC).
+        verifier: Version de la verificacion con que se probo.
+    """
+
+    source: str
+    candidate_id: str
+    verdict: str
+    score: float | None
+    tried_at: str
+    verifier: int
+
+
 class SubtitleStore:
     """Acceso a la base de estado de subtitulos (PostgreSQL o SQLite).
 
@@ -443,6 +464,50 @@ class SubtitleStore:
         with self.database.transaction() as conn:
             rows = conn.execute(
                 "SELECT at, video_path, action, file, backup, detail FROM actions ORDER BY id DESC LIMIT ?", (limit,)
+            ).fetchall()
+        return [_action(row) for row in rows]
+
+    def attempts(self, video_path: Path) -> list[AttemptRecord]:
+        """Candidatos probados para `video_path`, del mas nuevo al mas viejo.
+
+        Args:
+            video_path: Video.
+
+        Returns:
+            Los intentos.
+        """
+        with self.database.transaction() as conn:
+            rows = conn.execute(
+                "SELECT source, candidate_id, verdict, score, tried_at, verifier FROM attempts"
+                " WHERE video_path = ? ORDER BY tried_at DESC",
+                (str(video_path),),
+            ).fetchall()
+        return [
+            AttemptRecord(
+                source=as_text(row[0]),
+                candidate_id=as_text(row[1]),
+                verdict=as_text(row[2]),
+                score=None if row[3] is None else as_float(row[3]),
+                tried_at=as_text(row[4]),
+                verifier=as_int(row[5]),
+            )
+            for row in rows
+        ]
+
+    def actions(self, video_path: Path) -> list[ActionRecord]:
+        """Todos los cambios hechos sobre `video_path`, del mas nuevo al mas viejo.
+
+        Args:
+            video_path: Video.
+
+        Returns:
+            Los cambios.
+        """
+        with self.database.transaction() as conn:
+            rows = conn.execute(
+                "SELECT at, video_path, action, file, backup, detail FROM actions"
+                " WHERE video_path = ? ORDER BY id DESC",
+                (str(video_path),),
             ).fetchall()
         return [_action(row) for row in rows]
 

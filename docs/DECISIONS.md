@@ -486,3 +486,13 @@ MongoDB no hace falta.
 - **La contraseña** va en `~/.config/misflix/.env` (permisos 600) y nunca se muestra:
   `Settings` no la incluye en su `repr` y la url se enseña como `usuario:***@`.
 
+
+## 2026-11-29 — Revisión a mano de subtítulos en `core/`, para el centro de mando
+
+El centro de mando (repo aparte) necesita aceptar o rechazar los dudosos, reintentar y
+restaurar respaldos. Esas operaciones mueven archivos de la biblioteca y cambian el
+estado, así que viven acá, junto a las reglas que ya deciden eso (`_DONE`, la firma de
+los .srt, el respaldo), y no se copian en el panel. Toman el mismo candado que las
+pasadas y fallan en vez de esperar: el panel no se puede quedar colgado minutos. Aceptar
+deja el video `ok` (no hace falta un estado nuevo: lo resolvió una persona) y la firma de
+sus .srt al día, para que la pasada siguiente respete la decisión.

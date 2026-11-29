@@ -679,6 +679,20 @@ por episodio) — ver `docs/DECISIONS.md`.
    `dudoso`/`no_encontrado` se reevalúan en la pasada siguiente y los candidatos
    que fallaron se vuelven a verificar (la descarga ya está en caché).
 
+### Revisión a mano (`SubtitleReview`, `open_review`)
+
+Para decidir lo que la verificación deja dudoso (lo usa el centro de mando): `review`
+junta el estado, los candidatos probados (`SubtitleStore.attempts`), los cambios del
+video (`SubtitleStore.actions`), los archivos presentes y los respaldos restaurables.
+`accept` renombra el `.es.dudoso.srt` a `.es.srt` (el `.es.srt` anterior, si había, va
+al respaldo) y deja el video `ok` con la firma de sus .srt al día, así la pasada
+siguiente no lo reevalúa. `reject` manda el dudoso al respaldo y lo deja
+`no_encontrado` con el plazo normal de reintento (el candidato ya figura como probado:
+no se repite). `retry` borra el plazo de reintento de un video sin resolver. `restore`
+copia un respaldo de ese mismo video a su lugar si el original no existe (la pasada
+siguiente lo revisa, porque cambiaron sus .srt). Todas toman el candado de las pasadas
+y fallan con `ReviewError` si hay una en curso; solo actúan sobre videos de la base.
+
 ### Sincronía y verificación (`core/subtitles/sync.py`)
 
 Alineación por tramos: cada línea de diálogo recibe un desfase elegido entre
