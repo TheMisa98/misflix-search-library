@@ -613,10 +613,11 @@ class SubtitleService:
         if best_uncertain is not None and not self._spanish_sidecars(video.path):
             # Mejor algo para probar que nada: queda marcado en el nombre y en el estado.
             _, cues, report, candidate = best_uncertain
-            fixed = apply_alignment(cues, report)
-            source = f"{candidate.source} #{candidate.id}"
-            written = self._write(video.path, fixed, f"dudoso: {source}", suffix=_UNCERTAIN_SUFFIX)
-            return _Found(written, report, source), offered
+            fixed = _uncertain_cues(cues, report)
+            if fixed:
+                source = f"{candidate.source} #{candidate.id}"
+                written = self._write(video.path, fixed, f"dudoso: {source}", suffix=_UNCERTAIN_SUFFIX)
+                return _Found(written, report, source), offered
         return None, offered
 
     def _try_candidate(
@@ -932,6 +933,11 @@ class SubtitleReview:
         if file is None:
             return _empty_preview("No hay subtítulo en español al lado del video para mostrar.")
         all_cues = _read_cues(file)
+        if not all_cues:
+            return replace(
+                _empty_preview(f"{file.name} está vacío (no tiene ninguna línea): recházalo para que se busque otro."),
+                file=file,
+            )
         cues = dialogue_cues(all_cues) or all_cues
         reference = self._cached_reference(video_path)
         report = reference.check(cues) if reference and reference.available else None
@@ -1200,6 +1206,18 @@ def open_review(state_dir: Path, database: Database | None = None, cache_dir: Pa
         state_dir / "subs.lock",
         cache_dir / "subs" if cache_dir else None,
     )
+
+
+def _uncertain_cues(cues: Sequence[Cue], report: SyncReport) -> list[Cue]:
+    """Lo que se escribe como dudoso: alineado si la alineacion tiene sentido, si no tal cual.
+
+    Verificado en vivo: con puntaje 0 la alineacion puede mandar todo antes del segundo 0
+    y `apply_alignment` lo descarta, asi quedaron dos `.es.dudoso.srt` de 1 byte. Si la
+    alineacion pierde mas de la mitad de las lineas, se conservan los tiempos originales.
+    """
+    original = drop_credits(cues)
+    aligned = apply_alignment(cues, report)
+    return aligned if len(aligned) * 2 >= len(original) else original
 
 
 def _empty_preview(advice: str) -> SubtitlePreview:

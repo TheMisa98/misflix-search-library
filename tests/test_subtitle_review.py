@@ -9,6 +9,7 @@ import pytest
 from misflix.core.services import subtitle_service
 from misflix.core.services.subtitle_service import ReviewError, SubtitleReview, SubtitleStatus
 from misflix.core.subtitles.srt import format_srt, parse_srt
+from misflix.core.subtitles.sync import Alignment, ReferenceKind, SyncReport, SyncVerdict
 from misflix.infra.process_lock import exclusive_lock
 from misflix.infra.subtitle_store import SubtitleStore, VideoRecord
 from tests.test_subtitle_service import ENGLISH, OTHER_EPISODE, SPANISH, shifted
@@ -195,3 +196,28 @@ def test_adjust_refuses_without_a_safe_alignment(setup, tmp_path):
 
     with pytest.raises(ReviewError, match="ajuste seguro"):
         review.adjust(video)
+
+
+def test_an_empty_uncertain_subtitle_is_flagged_for_rejection(setup):
+    review, _, video = setup
+    path = video.with_name(f"{video.stem}.es.dudoso.srt")
+    path.write_text("\n")
+
+    preview = review.preview(video)
+
+    assert preview.file == path and preview.lines == [] and "vacío" in preview.advice
+
+
+def test_a_senseless_alignment_keeps_the_original_times():
+    report = SyncReport(
+        verdict=SyncVerdict.UNCERTAIN,
+        reference=ReferenceKind.SPEECH,
+        score=0.0,
+        in_sync_fraction=0.0,
+        alignment=Alignment(1.0, tuple(-100_000.0 for _ in SPANISH)),
+        dialogue=tuple(SPANISH),
+    )
+
+    kept = subtitle_service._uncertain_cues(SPANISH, report)
+
+    assert len(kept) == len(SPANISH) and kept[3].start == SPANISH[3].start

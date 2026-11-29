@@ -505,3 +505,11 @@ previa usa solo lo que ya dejó una pasada en la caché (validado por tamaño y 
 video); si no hay, muestra las líneas sin comparar. El ajuste reutiliza
 `apply_alignment`, lo mismo que corrige los desfasados en las pasadas, y solo se ofrece
 con veredicto `corregible`.
+
+## 2026-11-29 — Nunca escribir un `.es.dudoso.srt` vacío
+
+Verificado en vivo: dos dudosos (Alice 1988 y House S06E07) quedaron de 1 byte. Con
+puntaje 0 la alineación desplazaba todo antes del segundo 0 y `apply_alignment` lo
+descartaba. Ahora, si la alineación pierde más de la mitad de las líneas, el dudoso se
+guarda con sus tiempos originales (`_uncertain_cues`), y uno vacío no se escribe. La
+vista previa avisa si encuentra uno vacío de antes.
