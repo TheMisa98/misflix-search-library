@@ -579,6 +579,20 @@ services, or UI:
   `download.run_download_flow` picks between them based on `media.kind` — no
   destination prompt anymore.
 
+## Descarga de series (`core/services/series_download.py`)
+
+El flujo de series (pack de una temporada o de varias, episodios sueltos o en lote) vive
+en el núcleo, sin prompts, para que lo usen igual la terminal y el centro de mando.
+`SeriesDownloader(provider, serie, ui, tracker, series_dir)` tiene `plan()` (temporadas con
+pack y episodios), `season_packs(temporadas)` y `episodes(episodios)`. Todo lo que antes
+preguntaba o mostraba la terminal pasa por el `Protocol` `DownloadUI`: elegir opción,
+progreso de un archivo o de sus partes, links que deja el navegador (zpaste), reintentar
+cortes de red, avisos. `cli/download.py` lo implementa con Rich y prompts (`TerminalUI`) y
+conserva las confirmaciones de lote y el corte prolijo con Ctrl+C. Reglas que no cambian:
+un episodio siempre termina en `<Serie>/Season NN/<Serie> - SxxEyy.ext`; lo ya bajado se
+salta (una temporada completa, antes de abrir el navegador); el servidor elegido en el
+primer item se reusa en el resto; cada .rar de un pack se baja y se extrae por separado.
+
 ## Subtítulos en español (`misflix subs`)
 
 Mantiene subtítulos en español para la biblioteca: detecta qué videos los

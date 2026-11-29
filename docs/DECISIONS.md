@@ -513,3 +513,12 @@ puntaje 0 la alineación desplazaba todo antes del segundo 0 y `apply_alignment`
 descartaba. Ahora, si la alineación pierde más de la mitad de las líneas, el dudoso se
 guarda con sus tiempos originales (`_uncertain_cues`), y uno vacío no se escribe. La
 vista previa avisa si encuentra uno vacío de antes.
+
+## 2026-11-29 — Flujo de series en el núcleo, con una interfaz que implementa cada cliente
+
+El centro de mando tenía que poder bajar series, pero el flujo vivía en `cli/download.py`
+atado a los prompts. Copiarlo en el panel lo habría duplicado. Se movió a
+`core/services/series_download.py` y lo que dependía de la terminal pasó a un `Protocol`
+(`DownloadUI`, DIP): la terminal lo implementa con los mismos prompts y barras, la web con
+el estado de su descarga. La terminal se comporta igual salvo un detalle: en un pack de
+temporada cada episodio tiene su propia barra en vez de compartir una.
