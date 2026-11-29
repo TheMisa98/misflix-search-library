@@ -24,6 +24,7 @@ from misflix.core.services.subtitle_service import (
     VideoRecord,
     create_subtitle_service,
     notify,
+    open_database,
     open_store,
 )
 from misflix.providers.registry import get_subtitle_provider
@@ -86,6 +87,9 @@ def daemon(interval: int = typer.Option(15, help="Minutos entre pasadas.")) -> N
     Args:
         interval: Minutos de espera entre pasadas.
     """
+    settings = get_settings()
+    database = open_database(settings.database_url, settings.state_dir)
+    print(f"base de datos: {database.description}", flush=True)
     service = _service(log=lambda message: print(message, flush=True))
     blocked_backoff = timedelta(0)
     while True:
@@ -122,7 +126,8 @@ def status(
         all_rows: Listar todos los videos.
         actions: Cantidad de cambios recientes a mostrar.
     """
-    store = open_store(get_settings().state_dir)
+    settings = get_settings()
+    store = open_store(settings.state_dir, open_database(settings.database_url, settings.state_dir))
     prefix = str(path.resolve()) if path else None
     records = store.videos(None if all_rows else _PROBLEM_STATUSES, prefix)
     view.show_counts(store.summary(), "Subtítulos en español")
@@ -207,7 +212,10 @@ def _service(log: Callable[[str], None]) -> SubtitleService:
             "misflix: subdivx pide verificación", f"Se abrió {domain} en el navegador: resuelve el captcha.", "critical"
         )
 
-    return create_subtitle_service(get_subtitle_provider(on_challenge), settings.state_dir, settings.cache_dir, log)
+    database = open_database(settings.database_url, settings.state_dir)
+    return create_subtitle_service(
+        get_subtitle_provider(on_challenge), settings.state_dir, settings.cache_dir, log, database=database
+    )
 
 
 def _run_once(

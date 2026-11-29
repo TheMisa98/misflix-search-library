@@ -227,6 +227,10 @@ archivos se leyeron):
 - `MISFLIX_MOVIES_DIR` — carpeta por defecto para peliculas.
 - `MISFLIX_SERIES_DIR` — carpeta por defecto para series.
 - `MISFLIX_BOOKS_DIR` — carpeta por defecto para libros.
+- `MISFLIX_DATABASE_URL` — base PostgreSQL donde se guardan el estado de los subtítulos y
+  el registro de cada descarga (`postgresql://usuario:clave@127.0.0.1:5432/misflix`). Sin
+  ella se usa un SQLite en `~/.local/state/misflix`. `misflix db` muestra qué base se usa
+  y `misflix db migrar` pasa los datos de SQLite a PostgreSQL.
 
 ## Tests
 

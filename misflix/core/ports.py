@@ -1,8 +1,9 @@
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Iterator, Sequence
+from contextlib import AbstractContextManager
 from pathlib import Path
-from typing import Protocol, runtime_checkable
+from typing import Literal, Protocol, runtime_checkable
 
 from misflix.core.models import Author, DownloadedFile, DownloadOption, Media, MediaKind, SubtitleCandidate
 
@@ -218,3 +219,38 @@ class Downloader(Protocol):
                 cortada, etc.).
         """
         ...
+
+
+SqlParams = Sequence[object]
+Dialect = Literal["sqlite", "postgres"]
+
+
+class Cursor(Protocol):
+    """Lo que devuelve `Connection.execute` en los dos motores."""
+
+    def fetchone(self) -> tuple[object, ...] | None: ...
+
+    def fetchall(self) -> list[tuple[object, ...]]: ...
+
+    def __iter__(self) -> Iterator[tuple[object, ...]]: ...
+
+
+class Connection(Protocol):
+    """Una conexion dentro de una transaccion: solo `execute`, con placeholders `?`."""
+
+    def execute(self, sql: str, params: SqlParams = ()) -> Cursor: ...
+
+
+class Database(Protocol):
+    """Una base de datos de misflix (ver `SqliteDatabase` y `PostgresDatabase` en `infra/sql.py`).
+
+    Attributes:
+        dialect: Motor ("sqlite" o "postgres").
+        description: Descripcion legible y sin secretos (ruta del archivo, o
+            la url sin la contraseña).
+    """
+
+    dialect: Dialect
+    description: str
+
+    def transaction(self) -> AbstractContextManager[Connection]: ...

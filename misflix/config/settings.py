@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import os
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import lru_cache
 from pathlib import Path
 
@@ -61,6 +61,10 @@ class Settings:
         cache_dir: Cache regenerable (referencias de sincronia extraidas de
             cada video).
         config_files: Los `.env` que se leyeron (ver `existing_config_files`).
+        database_url: `MISFLIX_DATABASE_URL`: la base PostgreSQL donde guardar el
+            estado de subtitulos y el registro de descargas
+            (`postgresql://usuario:clave@host:puerto/base`). Sin ella se usa el
+            SQLite de `state_dir`.
     """
 
     movies_dir: Path
@@ -69,6 +73,8 @@ class Settings:
     state_dir: Path
     cache_dir: Path
     config_files: tuple[Path, ...] = ()
+    # repr=False: que la contraseña no aparezca si alguien imprime o loguea la configuracion
+    database_url: str | None = field(default=None, repr=False)
 
 
 @lru_cache
@@ -86,4 +92,5 @@ def get_settings() -> Settings:
         state_dir=Path(os.getenv("XDG_STATE_HOME", "~/.local/state")).expanduser() / "misflix",
         cache_dir=Path(os.getenv("XDG_CACHE_HOME", "~/.cache")).expanduser() / "misflix",
         config_files=existing_config_files(),
+        database_url=os.getenv("MISFLIX_DATABASE_URL") or None,
     )

@@ -21,7 +21,7 @@ from enum import StrEnum
 from pathlib import Path
 
 from misflix.core.models import DownloadedFile, SubtitleCandidate
-from misflix.core.ports import SubtitleProvider, SubtitleProviderError
+from misflix.core.ports import Database, SubtitleProvider, SubtitleProviderError
 from misflix.core.subtitles.matching import (
     matches_episode,
     matches_movie,
@@ -65,6 +65,7 @@ from misflix.infra.media_probe import (
 from misflix.infra.notify import notify
 from misflix.infra.process_lock import exclusive_lock
 from misflix.infra.spanish_detection import SpanishDetection, SpanishDetector
+from misflix.infra.sql import open_database
 from misflix.infra.subtitle_store import ActionRecord, SubtitleStore, VideoRecord
 
 # Re-exportados para `cli/` (que no importa `infra/`, ver CLAUDE.md).
@@ -78,6 +79,7 @@ __all__ = [
     "VideoRecord",
     "create_subtitle_service",
     "notify",
+    "open_database",
     "open_store",
 ]
 
@@ -199,6 +201,7 @@ class SubtitleService:
         log: Callable[[str], None] = lambda _: None,
         max_candidates: int = _MAX_CANDIDATES_PER_VIDEO,
         detector: SpanishDetector | None = None,
+        lock_path: Path | None = None,
     ):
         """Inicializa el servicio.
 
@@ -211,6 +214,10 @@ class SubtitleService:
             max_candidates: Candidatos nuevos a probar por video y pasada.
             detector: Detector de doblaje/subtitulos quemados (Whisper +
                 Tesseract); sin el, solo se miran los metadatos.
+            lock_path: Candado de "una pasada a la vez" (ver `run`). Por
+                defecto, `subs.lock` junto a `backup_dir`, es decir en la
+                carpeta de estado: antes salia de la ruta del SQLite, que con
+                PostgreSQL no existe.
         """
         self.provider = provider
         self.store = store
@@ -219,6 +226,7 @@ class SubtitleService:
         self.log = log
         self.max_candidates = max_candidates
         self.detector = detector
+        self.lock_path = lock_path or backup_dir.with_name("subs.lock")
         self._tools: frozenset[str] = detector.tools if detector else frozenset()
         self._run_stamp = datetime.now(UTC).strftime("%Y-%m-%d_%H%M%S")
 
@@ -257,7 +265,7 @@ class SubtitleService:
             El resumen de la pasada (`aborted` dice si el repo quedo bloqueado;
             `busy`, si no se hizo nada porque habia otra pasada en curso).
         """
-        with exclusive_lock(self.store.path.with_name("subs.lock")) as acquired:
+        with exclusive_lock(self.lock_path) as acquired:
             if not acquired:
                 return RunSummary(busy=True)
             return self._run(movies_dir, series_dir, path_prefix, force, download, on_progress, on_result)
@@ -766,34 +774,51 @@ class SubtitleService:
 
 
 def create_subtitle_service(
-    provider: SubtitleProvider, state_dir: Path, cache_dir: Path, log: Callable[[str], None] = lambda _: None
+    provider: SubtitleProvider,
+    state_dir: Path,
+    cache_dir: Path,
+    log: Callable[[str], None] = lambda _: None,
+    database: Database | None = None,
 ) -> SubtitleService:
     """Arma un `SubtitleService` con la base y carpetas por defecto bajo `state_dir`/`cache_dir`.
 
     Args:
         provider: Repo de subtitulos.
-        state_dir: Carpeta de estado (`~/.local/state/misflix`).
+        state_dir: Carpeta de estado (`~/.local/state/misflix`): respaldos y
+            candado de la pasada, y el SQLite si no hay otra base.
         cache_dir: Carpeta de cache (`~/.cache/misflix`).
         log: Donde escribir el progreso.
+        database: Base a usar (ver `open_database`). Por defecto, el SQLite
+            de `state_dir`.
 
     Returns:
         El servicio listo para usar.
     """
-    store = SubtitleStore(state_dir / "subs.db")
+    store = SubtitleStore(database or open_database(None, state_dir))
     detector = SpanishDetector(cache_dir / "subs", log)
-    return SubtitleService(provider, store, cache_dir / "subs", state_dir / "subs-respaldo", log, detector=detector)
+    return SubtitleService(
+        provider,
+        store,
+        cache_dir / "subs",
+        state_dir / "subs-respaldo",
+        log,
+        detector=detector,
+        lock_path=state_dir / "subs.lock",
+    )
 
 
-def open_store(state_dir: Path) -> SubtitleStore:
+def open_store(state_dir: Path, database: Database | None = None) -> SubtitleStore:
     """Abre la base de estado sin armar el servicio (para `misflix subs status`).
 
     Args:
-        state_dir: Carpeta de estado.
+        state_dir: Carpeta de estado (el SQLite, si no hay otra base).
+        database: Base a usar (ver `open_database`). Por defecto, el SQLite
+            de `state_dir`.
 
     Returns:
         La base.
     """
-    return SubtitleStore(state_dir / "subs.db")
+    return SubtitleStore(database or open_database(None, state_dir))
 
 
 def _episodes_to_try(video: LibraryVideo) -> list[int | None]:
