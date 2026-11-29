@@ -50,7 +50,21 @@ from scraped repos, rendering cover art in the terminal via Kitty's graphics pro
 The codebase is layered so that adding a new scraping source never touches the CLI,
 services, or UI:
 
-- **`misflix/cli/`** — Typer commands only. `search.py` and `download.py` each expose two
+- **`misflix/cli/`** — Typer commands only. `app.py` is the root: run with no
+  subcommand, its callback opens `home.run()`, an interactive menu ("¿Qué quieres
+  hacer?") whose entries call the same flows as the commands below, so nothing has to be
+  remembered (Ctrl+C inside an entry goes back to the menu; at the menu, it exits). It
+  also registers three Spanish shortcuts under a "Uso rápido" help panel — `buscar`
+  (= `search movies`), `libro [--autor]` (= `search books`) and `pegar` (= `links`,
+  asking first what's being pasted, via `links.paste`) — while the original English
+  commands stay exactly as they were under "Más comandos", so nothing that already
+  called them breaks (the systemd unit runs `misflix subs daemon`). Typer's fixed help
+  strings (panel titles, `[required]`, `Aborted.`) are module constants in
+  `typer.rich_utils`, overridden to Spanish at import; only the help option's own "Show
+  this message and exit." is hard-coded inside Typer's vendored click, so it stays.
+  Every command passes its help text explicitly (`help=`) instead of letting Typer use
+  the docstring, which printed the Google-style `Args:` block on the help screen.
+  `search.py` and `download.py` each expose two
   subcommands, `movies` and `books` (`search movies "query"` / `search books "query"`,
   `download movies <source> <id>` / `download books <source> <id>`), splitting by what
   the resolved `Media.kind` actually is rather than by which provider returned it — a
@@ -78,17 +92,26 @@ services, or UI:
   below) truncates what it draws but not `results` itself; `_search_loop` keeps the
   full list and a `start` offset across prompts within the same query, and
   `_prompt_pick_or_search_again` — told `[start, end)`, the range actually drawn —
-  returns the `_MORE` sentinel when the user types `mas`/`más` and there's more beyond
+  returns the `_MORE` sentinel when the user types `m`/`mas`/`más` and there's more beyond
   `end`, which makes `_search_loop` redraw starting at `end` (same numbering carries
   over, since cards are labeled with their absolute position in `results`, not their
   position on the page) instead of treating "mas" as a new query; `mas` typed when
   there's nothing left to page just falls through as a literal new search, same as any
-  other text. `config.py` prints the resolved settings. No scraping or business logic
+  other text. The prompt itself is a one-line hint ("Número → descargar · m → ver
+  más · texto → buscar otra cosa · Enter → salir") instead of a sentence-long question.
+  `browse_movies`/`browse_books` are the public entry points the shortcuts and the menu
+  share with `search movies|books`. `config.py` shows the resolved settings as a table
+  (each folder, the variable that sets it, and whether it exists — a missing library
+  folder is the usual reason for "nothing found") plus which `.env` files were read;
+  `misflix config` alone does the same as `config show`. No scraping or business logic
   lives here.
   - `links.py` covers the case where the user already has links resolved from before
     (ex. a Mediafire link for a whole series, gotten from a previous session) and wants
     to insert them directly, skipping `search`/a provider entirely — `links movies`
-    (movie or series, same split as `search`/`download`) and `links books`. It has no
+    (movie or series, same split as `search`/`download`) and `links books`, plus
+    `paste()` (behind `misflix pegar` and the menu), which starts by asking what's being
+    pasted — a movie, one episode, a whole season (one link per episode) or a book —
+    instead of the old "¿Es una serie? [y/N]" followed by a second yes/no. It has no
     `query`/`source`/`media_id` arguments: everything is prompted interactively, since
     there's nothing to look up. It reuses `DownloadService.download_parts`/
     `extract_and_organize` and `prompts.collect_direct_links` (now parameterized with an
@@ -229,7 +252,11 @@ services, or UI:
   `resolve_folder_name` (Plex-style `Titulo (anio)` via IMDb; falls back to the raw
   title/year on the `Media` when there's no IMDb match); `download_parts` (sequential
   multi-part downloads into a folder, resolving Mediafire pages to their direct link
-  along the way, with a per-part progress callback); `extract_and_organize` (unpack the
+  along the way, with a per-part progress callback; its optional `completed` dict, owned
+  by the caller across `run_with_retry` attempts, records each part as it finishes and
+  makes a retry skip those parts without touching the network — verified live: with
+  Mediafire challenging every file page, a retry used to die again on part 1, which was
+  already complete); `extract_and_organize` (unpack the
   downloaded `.rar` and flatten the video(s) out of it — see `infra/archives.py`; used
   for every single-item download: movies, single episodes, and now each individual
   episode inside a season pack too). It calls `extract_rar` without checking the
@@ -443,11 +470,38 @@ services, or UI:
     un-touched video would silently never show up as newly added.
   - `downloader.py` — streaming download with a progress callback; wraps any
     `httpx.HTTPError` (dead link, connection cut mid-stream, etc.) into `DownloadError`
-    and deletes whatever partial file it had written before re-raising.
+    and leaves the partial file on disk, so a retry resumes it with a `Range` header
+    instead of starting over.
+  - `net_errors.py` — `describe_link_error(exc)`: a short Spanish reason for a failed
+    download ("el servidor negó el acceso (403)", "se cortó la conexión", ...), found by
+    walking the exception chain down to the httpx/curl_cffi cause. The raw text of those
+    exceptions is English, with the full URL and a link to MDN — that's what used to be
+    printed when Mediafire started answering 403 (verified live). Re-exported from
+    `download_service.py` for `cli/download.py`'s `run_with_retry`.
   - `filesystem.py` — filename sanitizing, dir creation, and `part_number` (extracts the
     `partN` number from a filename or url — shared by `archives.py`, for sorting `.rar`
     volumes, and `ui/prompts.py`, for sorting pasted links).
-- **`misflix/ui/`** — terminal presentation. `views.py` and `prompts.show_cover` render
+- **`misflix/ui/`** — terminal presentation. Everything prints through one shared
+  console, `theme.console`, built with `theme.THEME`: the SynthWave '84 palette of the
+  user's own Kitty (`~/.config/kitty/kitty.conf` — pink `#ff7edb`, cyan `#36f9f6`,
+  yellow `#fede5d`, red `#fe4450`, lavender `#9d8bca`, gray `#848bbd`) behind semantic
+  styles (`pregunta`, `aviso`, `error`, `exito`, `pista`, `borde`, `encabezado`,
+  `numero`...) instead of loose color names. Named colors were misleading there:
+  Rich's "blue" is that terminal's ANSI blue, the dark purple `#614d85`, nearly
+  invisible on its `#2a2139` background (it was the MEDIAFIRE host color), and "green"
+  was the same cyan as "cyan". Rich's own styles (progress bars, spinner, rules, table
+  titles) are themed too, and its automatic highlighting is off so numbers and paths
+  inside messages don't get colors from outside the palette. Titles, authors, option
+  labels, paths and typed queries are passed through `rich.markup.escape` before
+  going into markup: Rich read a lowercase bracketed word as a style tag, so a title
+  like "Peli [latino]" showed up as "Peli ", and one containing "[/red]" crashed the
+  render (verified live). `cli/app.py` applies the
+  same palette to Typer's help screen through `typer.rich_utils`' `STYLE_*`
+  constants, since Typer draws it with its own console. `banner.py` is the menu's
+  start screen: the "MISFLIX" block logo and a braille Snorlax (the user's own
+  drawing), each with a vertical gradient of palette colors (`gradient_text`/`blend`),
+  side by side when the terminal fits both (104 columns), stacked when it doesn't, and
+  just the name when not even the logo fits. `views.py` and `prompts.show_cover` render
   covers via `image_render.CoverRenderer.render_grid`, which lays cards (a `rich`
   renderable + its cover) out in a real grid using Kitty's `--place` placement and
   cursor-position queries (`\x1b[6n`) to know where each row starts, falling back to a
@@ -485,8 +539,17 @@ services, or UI:
   a number for a result that isn't currently on screen (whether cut off this page or
   on a different one) isn't silently misread as picking whatever `results` happens to
   have at that index; it falls through to "not a valid number" and is treated as a new
-  search query instead, same as any other out-of-range input. `prompts.py` drives the
-  interactive flow: `choose_option` (and `option_host`, extracting just the server name
+  search query instead, same as any other out-of-range input. Cards show the kind in
+  Spanish (`labels.kind_label`: Película/Serie/Libro, also on `show_cover`) and no
+  longer the internal id, which only `misflix download` needs. Every numbered list
+  (`_prompt_choice`, behind `choose_option`/`choose_season`/`choose_episode`/
+  `choose_author`/`choose_series_mode`/`choose_from_list`) takes Enter to go back and
+  returns `None`, which each caller handles (back to the previous step; in a batch, that
+  item is skipped) — before, Ctrl+C was the only way out of a list, and it ended the
+  whole command; a single option or season is picked without asking. `confirm` replaces
+  `typer.confirm` (Spanish `[S/n]`, accepting s/sí/n/no) and `ask_text`/`ask_number`
+  replace `typer.prompt` (Spanish validation messages; Enter goes back). `prompts.py`
+  drives the interactive flow: `choose_option` (and `option_host`, extracting just the server name
   from a label like `"MEGA (1080p)"`, reused by the batch flow to stick to one
   preferred host), `choose_series_mode`/`choose_season`/`choose_episode` for series
   (`choose_series_mode` always offers all of `season_pack` — only when packs

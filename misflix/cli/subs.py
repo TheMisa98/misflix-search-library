@@ -38,7 +38,13 @@ _SERVICE_NAME = "misflix-subs.service"
 _MAX_BLOCKED_BACKOFF = timedelta(hours=8)
 
 
-@app.command("run")
+@app.command(
+    "run",
+    help=(
+        "Hace una pasada: verifica los subtítulos que ya hay, corrige los desfasados y baja de subdivx "
+        "los que faltan. Con una ruta, solo los videos de esa carpeta."
+    ),
+)
 def run(
     path: Annotated[
         Path | None, typer.Argument(help="Solo videos bajo esta ruta (carpeta de una serie, temporada...).")
@@ -56,24 +62,24 @@ def run(
     settings = get_settings()
     if path is not None and _outside_library(path, settings):
         view.info(
-            f"[yellow]{path} no está dentro de la biblioteca[/yellow] (películas: {settings.movies_dir}, "
-            f"series: {settings.series_dir}). Revisa MISFLIX_MOVIES_DIR/MISFLIX_SERIES_DIR en {user_config_file()}."
+            f"[aviso]{path} no está dentro de la biblioteca[/aviso] (películas: {settings.movies_dir}, "
+            f"series: {settings.series_dir}). Revisa MISFLIX_MOVIES_DIR y MISFLIX_SERIES_DIR en {user_config_file()}."
         )
         raise typer.Exit(1)
     service = _service(log=view.info)
     summary = _run_once(service, path, force=force, download=not no_download, verbose=True)
     if summary.busy:
         view.info(
-            "[yellow]Hay otra pasada en curso (probablemente el servicio).[/yellow] Esperá a que termine, "
-            f"o detenelo con: systemctl --user stop {_SERVICE_NAME}"
+            "[aviso]Hay otra pasada en curso (probablemente el servicio).[/aviso] Espera a que termine, "
+            f"o detenlo con: systemctl --user stop {_SERVICE_NAME}"
         )
         raise typer.Exit(1)
     view.show_counts(summary.by_status, f"Pasada: {summary.processed} de {summary.scanned} videos evaluados")
     if summary.aborted:
-        view.info(f"[yellow]subdivx no disponible: {summary.aborted}[/yellow]")
+        view.info(f"[aviso]subdivx no disponible: {summary.aborted}[/aviso]")
 
 
-@app.command("daemon")
+@app.command("daemon", help="Hace pasadas sin parar, cada tantos minutos (es lo que corre el servicio de systemd).")
 def daemon(interval: int = typer.Option(15, help="Minutos entre pasadas.")) -> None:
     """Corre pasadas para siempre (lo que ejecuta el servicio de systemd).
 
@@ -100,7 +106,10 @@ def daemon(interval: int = typer.Option(15, help="Minutos entre pasadas.")) -> N
         time.sleep(wait.total_seconds())
 
 
-@app.command("status")
+@app.command(
+    "status",
+    help="Muestra cuántos videos hay en cada estado, cuáles necesitan atención y los últimos cambios.",
+)
 def status(
     path: Annotated[Path | None, typer.Argument(help="Solo videos bajo esta ruta.")] = None,
     all_rows: bool = typer.Option(False, "--todos", help="Listar todos los videos, no solo los que tienen problemas."),
@@ -121,7 +130,7 @@ def status(
     view.show_actions([(a.at, a.action, a.file, a.backup, a.detail) for a in store.recent_actions(actions)])
 
 
-@app.command("sync")
+@app.command("sync", help="Verifica y sincroniza un .srt puntual contra su video y lo guarda como <video>.es.srt.")
 def sync(
     video: Annotated[Path, typer.Argument(exists=True, dir_okay=False, help="Archivo de video.")],
     subtitle: Annotated[Path, typer.Argument(exists=True, dir_okay=False, help="Subtítulo .srt a sincronizar.")],
@@ -135,19 +144,22 @@ def sync(
     service = _service(log=view.info)
     report, written = service.sync_file(video, subtitle)
     if report is None:
-        view.info("[red]El video no tiene subtítulo ni audio contra el cual verificar.[/red]")
+        view.info("[error]El video no tiene subtítulo ni audio contra el cual verificar.[/error]")
         raise typer.Exit(1)
     view.info(
         f"Veredicto: [bold]{report.verdict}[/bold] contra {report.reference} "
         f"(puntaje {report.score:+.2f}, {report.alignment.cuts} cortes, ratio {report.alignment.ratio:.4f})"
     )
     if written is None:
-        view.info("[yellow]No se escribió nada: el subtítulo no corresponde al video o no es concluyente.[/yellow]")
+        view.info("[aviso]No se escribió nada: el subtítulo no corresponde al video o no es concluyente.[/aviso]")
         raise typer.Exit(1)
-    view.info(f"[green]Escrito:[/green] {written}")
+    view.info(f"[exito]Escrito:[/exito] {written}")
 
 
-@app.command("install-service")
+@app.command(
+    "install-service",
+    help="Instala y arranca el servicio de systemd (de usuario) que corre `misflix subs daemon`.",
+)
 def install_service(interval: int = typer.Option(15, help="Minutos entre pasadas.")) -> None:
     """Instala y arranca el servicio de systemd (de usuario) que corre `misflix subs daemon`.
 
@@ -159,8 +171,8 @@ def install_service(interval: int = typer.Option(15, help="Minutos entre pasadas
     missing = [str(d) for d in (settings.movies_dir, settings.series_dir) if not d.is_dir()]
     if missing:
         view.info(
-            f"[red]No existen {', '.join(missing)}.[/red] Definí MISFLIX_MOVIES_DIR/MISFLIX_SERIES_DIR "
-            "(o corré esto desde el repo, donde está el .env) antes de instalar el servicio."
+            f"[error]No existen {', '.join(missing)}.[/error] Define MISFLIX_MOVIES_DIR y MISFLIX_SERIES_DIR "
+            f"en {user_config_file()} antes de instalar el servicio."
         )
         raise typer.Exit(1)
     unit_path = Path.home() / ".config" / "systemd" / "user" / _SERVICE_NAME
@@ -183,7 +195,7 @@ def install_service(interval: int = typer.Option(15, help="Minutos entre pasadas
     )
     for command in (["daemon-reload"], ["enable", "--now", _SERVICE_NAME], ["restart", _SERVICE_NAME]):
         subprocess.run(["systemctl", "--user", *command], check=True)
-    view.info(f"[green]Servicio instalado y corriendo:[/green] {unit_path}")
+    view.info(f"[exito]Servicio instalado y corriendo:[/exito] {unit_path}")
     view.info(f"Logs: journalctl --user -u {_SERVICE_NAME} -f")
 
 
@@ -192,7 +204,7 @@ def _service(log: Callable[[str], None]) -> SubtitleService:
 
     def on_challenge(domain: str) -> None:
         notify(
-            "misflix: subdivx pide verificación", f"Se abrió {domain} en el navegador: resolvé el captcha.", "critical"
+            "misflix: subdivx pide verificación", f"Se abrió {domain} en el navegador: resuelve el captcha.", "critical"
         )
 
     return create_subtitle_service(get_subtitle_provider(on_challenge), settings.state_dir, settings.cache_dir, log)
@@ -210,7 +222,7 @@ def _run_once(
 
     def progress(index: int, total: int, video: LibraryVideo) -> None:
         if verbose:
-            view.info(f"[dim]({index}/{total}) {video.path.name}[/dim]")
+            view.info(f"[pista]({index}/{total}) {video.path.name}[/pista]")
 
     return service.run(
         settings.movies_dir,

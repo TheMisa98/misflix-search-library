@@ -45,3 +45,35 @@ def test_show_results_pages_from_a_given_start_and_numbers_cards_absolutely(monk
     assert shown == (1, 2)
     # Solo se le pasan a render_grid los resultados desde `start` en adelante.
     assert seen_card_counts == [2]
+
+
+def test_cards_show_brackets_in_titles_literally_and_the_kind_in_spanish(monkeypatch):
+    from rich.console import Console
+
+    from misflix.ui.theme import THEME
+
+    rendered: list[str] = []
+
+    def fake_grid(self, cards, columns=2):
+        console = Console(width=80, theme=THEME, record=True, color_system=None)
+        for card in cards:
+            console.print(card.renderable)
+        rendered.append(console.export_text())
+        return len(cards)
+
+    monkeypatch.setattr(views.CoverRenderer, "render_grid", fake_grid)
+    media = Media(
+        id="x",
+        title="Peli [latino] [/red]",
+        kind=MediaKind.MOVIE,
+        source="a",
+        page_url="http://example.com",
+        author="Autor [bold]",
+    )
+
+    views.show_results([media])
+
+    assert "Peli [latino] [/red]" in rendered[0]
+    assert "Autor [bold]" in rendered[0]
+    assert "Película · a" in rendered[0]
+    assert "id:" not in rendered[0]

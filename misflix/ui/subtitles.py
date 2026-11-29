@@ -5,25 +5,24 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 
-from rich.console import Console
 from rich.table import Table
 
-console = Console()
+from misflix.ui.theme import console
 
 # Etiqueta legible y color de cada estado (ver `SubtitleStatus`).
 STATUS_LABELS: dict[str, tuple[str, str]] = {
-    "audio_es": ("Tiene doblaje en español", "dim"),
-    "sub_es_incrustado": ("Trae subtítulos en español incrustados", "dim"),
-    "release_es": ("El nombre indica español (doblado/subtitulado)", "dim"),
-    "subs_quemados": ("Subtítulos en español quemados en la imagen", "dim"),
-    "ok": ("Subtítulo existente verificado", "green"),
-    "corregido": ("Subtítulo existente resincronizado", "green"),
-    "descargado": ("Subtítulo bajado y verificado", "green"),
-    "dudoso": ("Verificación no concluyente", "yellow"),
-    "pendiente": ("Falta bajar (subdivx no disponible)", "yellow"),
-    "no_encontrado": ("Ningún candidato verificó", "red"),
-    "sin_referencia": ("Sin subtítulo ni audio para verificar", "red"),
-    "error": ("Error", "red"),
+    "audio_es": ("Tiene doblaje en español", "pista"),
+    "sub_es_incrustado": ("Trae subtítulos en español incrustados", "pista"),
+    "release_es": ("El nombre indica español (doblado/subtitulado)", "pista"),
+    "subs_quemados": ("Subtítulos en español quemados en la imagen", "pista"),
+    "ok": ("Subtítulo existente verificado", "exito"),
+    "corregido": ("Subtítulo existente resincronizado", "exito"),
+    "descargado": ("Subtítulo bajado y verificado", "exito"),
+    "dudoso": ("Verificación no concluyente", "aviso"),
+    "pendiente": ("Falta bajar (subdivx no disponible)", "aviso"),
+    "no_encontrado": ("Ningún candidato verificó", "error"),
+    "sin_referencia": ("Sin subtítulo ni audio para verificar", "error"),
+    "error": ("Error", "error"),
 }
 
 
@@ -34,7 +33,7 @@ def show_counts(counts: Mapping[str, int], title: str) -> None:
         counts: Estado -> cantidad.
         title: Titulo de la tabla.
     """
-    table = Table(title=title, border_style="cyan", header_style="bold cyan")
+    table = Table(title=title, border_style="borde", header_style="encabezado")
     table.add_column("Estado")
     table.add_column("Videos", justify="right")
     for status, (label, style) in STATUS_LABELS.items():
@@ -55,7 +54,7 @@ def show_videos(rows: Sequence[tuple[str, str, str]], title: str) -> None:
     """
     if not rows:
         return
-    table = Table(title=title, border_style="cyan", header_style="bold cyan")
+    table = Table(title=title, border_style="borde", header_style="encabezado")
     table.add_column("Video", overflow="fold")
     table.add_column("Estado", no_wrap=True)
     table.add_column("Detalle", overflow="fold")
@@ -73,7 +72,7 @@ def show_actions(rows: Sequence[tuple[str, str, str | None, str | None, str]]) -
     """
     if not rows:
         return
-    table = Table(title="Últimos cambios", border_style="cyan", header_style="bold cyan")
+    table = Table(title="Últimos cambios", border_style="borde", header_style="encabezado")
     table.add_column("Cuándo", no_wrap=True)
     table.add_column("Acción", no_wrap=True)
     table.add_column("Archivo", overflow="fold")

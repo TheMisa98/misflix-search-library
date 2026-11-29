@@ -400,3 +400,54 @@ anotado en el módulo (versión 4, verificada en vivo) y probado con entradas
 sintéticas. Si cambia, o el cuerpo viene en `br`, la entrada se ignora en silencio y el
 flujo cae al pegado manual de siempre. Enter durante la espera (o pegar los links igual)
 lleva al mismo paso manual.
+
+## 2026-11-29 — CLI más intuitiva: menú, atajos en español y Enter para volver, sin dependencias nuevas
+
+Pedido del usuario: la CLI se sentía tosca. Había que recordar comandos en inglés
+(`search movies` incluso para series), las listas numeradas no tenían salida salvo
+Ctrl+C, que cortaba todo, las confirmaciones eran el `[Y/n]` de Typer y los errores
+mostraban el texto crudo de httpx en inglés, con la url completa y un link a MDN.
+`config show` imprimía el `Settings(...)` de Python.
+
+- `misflix` sin argumentos abre un menú ("¿Qué quieres hacer?") en vez de la ayuda,
+  que queda en `-h`. Ctrl+C dentro de una opción vuelve al menú.
+- Atajos en español: `buscar`, `libro [--autor]` y `pegar`. Los comandos en inglés
+  siguen iguales: el servicio de systemd corre `misflix subs daemon`, y la costumbre del
+  usuario no tiene por qué romperse.
+- En toda lista numerada, Enter vuelve al paso anterior; con una sola opción, se elige
+  sola. Las preguntas de sí o no, de texto y de número son propias (`prompts.confirm`,
+  `ask_text`, `ask_number`), en español y con tú, lo que también cierra el pendiente del
+  voseo.
+- Los errores de descarga se resumen en una frase en español a partir de la causa real
+  (`infra/net_errors.py`), y un reintento salta las partes que ya terminaron.
+- Los textos fijos de la ayuda de Typer se traducen con las constantes de
+  `typer.rich_utils`. "Show this message and exit." queda en inglés: está fijo dentro
+  del click que trae Typer, y parchearlo sería frágil ante cada actualización.
+
+**Descartado**:
+- Menús con flechas (questionary, InquirerPy, simple-term-menu): sería una dependencia
+  nueva que toma el control de la terminal, y convive mal con las portadas de Kitty,
+  que quedan fijadas a filas de la pantalla, y con las barras de progreso de Rich. Los
+  números con Enter para volver resuelven lo mismo sin eso.
+- El autocompletado de Typer (`--install-completion`): no genera nada para nushell, el
+  shell del usuario, y esas opciones solo ensuciaban la ayuda.
+
+## 2026-11-29 — Tema SynthWave '84 tomado del Kitty del usuario, y banner con Snorlax
+
+Pedido del usuario: que la CLI combine con su terminal, y que el comando interactivo
+arranque con "misflix" en ASCII y un Snorlax en braille que pasó él mismo. Los colores
+salen de su `~/.config/kitty/kitty.conf` (SynthWave '84), detrás de estilos por
+significado en `ui/theme.py`. Una sola consola compartida los aplica en toda la UI;
+antes había una por módulo, sin tema.
+
+**Motivo**: con colores con nombre, Rich usa la paleta ANSI de la terminal, y en esta
+paleta "blue" es el morado oscuro `#614d85`, casi invisible sobre el fondo `#2a2139`
+(era el color de MEDIAFIRE), y "green" es el mismo cian que "cyan". Con los valores
+exactos se ve igual que la terminal y cada estilo dice algo distinto. Las tarjetas de
+resultados se dibujan en una consola aparte que iba fija en 16 colores; ahora usa el
+mismo modo de color que la principal, para que no se aproximen.
+
+El logo es texto fijo, no una dependencia nueva (pyfiglet). El banner se acomoda al
+ancho: lado a lado desde 104 columnas, uno arriba del otro si no entran, y solo el
+nombre si ni el logo entra, en vez de deformar el dibujo.
+

@@ -7,8 +7,7 @@ import time
 from collections.abc import Callable
 from pathlib import Path
 
-import typer
-from rich.console import Console
+from rich.markup import escape
 from rich.panel import Panel
 from rich.progress import BarColumn, DownloadColumn, Progress, TimeRemainingColumn, TransferSpeedColumn
 from rich.table import Table
@@ -16,14 +15,102 @@ from rich.table import Table
 from misflix.core.models import Author, DownloadOption, Media, MediaKind
 from misflix.infra.filesystem import part_number
 from misflix.ui.image_render import Card, CoverRenderer, FetchBytes
-
-console = Console()
+from misflix.ui.labels import kind_label
+from misflix.ui.theme import console
 
 _URL_RE = re.compile(r"https?://\S+")
 _LABEL_RE = re.compile(r"^(?P<host>\S+)(?:\s*\((?P<quality>.+)\))?$")
-_HOST_COLORS = {"MEGA": "red", "MEDIAFIRE": "blue"}
+_HOST_COLORS = {"MEGA": "host.mega", "MEDIAFIRE": "host.mediafire"}
 _BRACKETED_PASTE_RE = re.compile(r"\x1b\[20[01]~")
 _EPISODE_LABEL_RE = re.compile(r"^(?P<show>.*?)\s*(?P<code>\d+x\d+)$")
+_YES = {"s", "si", "sí", "y", "yes"}
+_NO = {"n", "no"}
+
+
+def confirm(question: str, default: bool = True) -> bool:
+    """Pregunta sí o no, en español.
+
+    Reemplaza a `typer.confirm`, que muestra `[Y/n]` en inglés y no acepta
+    "s"/"sí". Enter elige el valor por defecto, que va en mayúscula en la
+    pista (`[S/n]` o `[s/N]`).
+
+    Args:
+        question: Pregunta a mostrar, ej. "¿Reintentar la descarga?".
+        default: Respuesta si se presiona Enter sin escribir nada.
+
+    Returns:
+        True si la respuesta fue sí.
+    """
+    hint = escape("[S/n]" if default else "[s/N]")
+    while True:
+        raw = console.input(f"[pregunta]{question}[/pregunta] {hint} ").strip().lower()
+        if not raw:
+            return default
+        if raw in _YES:
+            return True
+        if raw in _NO:
+            return False
+        console.print("[error]Responde s (sí) o n (no).[/error]")
+
+
+def ask_text(question: str) -> str | None:
+    """Pide un texto libre; Enter sin escribir nada vuelve atrás.
+
+    Args:
+        question: Pregunta a mostrar, ej. "¿Qué película o serie buscas?".
+
+    Returns:
+        El texto, sin espacios alrededor, o None si se dejó vacío.
+    """
+    raw = console.input(f"[pregunta]{question}[/pregunta] [pista](Enter para volver)[/pista] › ").strip()
+    return raw or None
+
+
+def ask_number(question: str, default: int | None = None) -> int | None:
+    """Pide un número entero positivo, reintentando hasta que lo sea.
+
+    Reemplaza a `typer.prompt(type=int)`, cuyo error ("is not a valid
+    integer") sale en inglés.
+
+    Args:
+        question: Pregunta a mostrar, ej. "Número de temporada".
+        default: Valor si se presiona Enter sin escribir nada. Sin
+            default, Enter vuelve atrás.
+
+    Returns:
+        El número, el default si se dejó vacío, o None si se dejó vacío y no
+        hay default.
+    """
+    hint = f"Enter = {default}" if default is not None else "Enter para volver"
+    while True:
+        raw = console.input(f"[pregunta]{question}[/pregunta] [pista]({hint})[/pista] › ").strip()
+        if not raw:
+            return default
+        if raw.isdigit() and int(raw) > 0:
+            return int(raw)
+        console.print("[error]Escribe un número, por ejemplo 3.[/error]")
+
+
+def choose_from_list(title: str, labels: list[str], back_label: str = "volver") -> int | None:
+    """Muestra `labels` numeradas y pide elegir una.
+
+    Args:
+        title: Título de la lista, ej. "¿Qué quieres hacer?".
+        labels: Opciones a mostrar, en orden.
+        back_label: Qué hace Enter sin elegir nada (ej. "salir").
+
+    Returns:
+        El índice (0-based) elegido, o None si se presionó Enter.
+    """
+    table = Table(title=title, border_style="borde", header_style="encabezado", show_header=False)
+    table.add_column("#", justify="right", style="numero", no_wrap=True)
+    table.add_column("Opción")
+    for i, label in enumerate(labels, start=1):
+        table.add_row(str(i), label)
+    console.print(table)
+
+    choice = _prompt_choice("Elige una opción", len(labels), back_label=back_label)
+    return None if choice is None else choice - 1
 
 
 def show_cover(media: Media, fetch_bytes: FetchBytes | None = None, landscape: bool = False) -> None:
@@ -61,10 +148,10 @@ def show_cover(media: Media, fetch_bytes: FetchBytes | None = None, landscape: b
             queda mal a una de las dos, asi que la caja de un episodio es
             mas ancha que alta en vez de al reves.
     """
-    title = f"{media.title} ({media.year})" if media.year else media.title
-    body = f"[dim]{media.author}[/dim]\n" if media.author else ""
-    body += f"[dim]{media.kind.value} · {media.source}[/dim]"
-    panel = Panel(body, title=title, border_style="cyan", expand=False)
+    title = escape(f"{media.title} ({media.year})" if media.year else media.title)
+    body = f"[pista]{escape(media.author)}[/pista]\n" if media.author else ""
+    body += f"[pista]{kind_label(media.kind)} · {media.source}[/pista]"
+    panel = Panel(body, title=title, border_style="borde", expand=False)
     card_width = max(20, console.size.width - 4)
 
     if not media.cover_url:
@@ -79,17 +166,18 @@ def show_cover(media: Media, fetch_bytes: FetchBytes | None = None, landscape: b
             CoverRenderer().render_grid([card], columns=1, card_width=card_width, centered=True)
 
     if media.synopsis:
-        console.print(Panel(media.synopsis, title="Sinopsis", border_style="cyan", expand=False), justify="center")
+        console.print(Panel(media.synopsis, title="Sinopsis", border_style="borde", expand=False), justify="center")
 
 
-def choose_option(options: list[DownloadOption], kind: MediaKind | None = None) -> DownloadOption:
+def choose_option(options: list[DownloadOption], kind: MediaKind | None = None) -> DownloadOption | None:
     """Muestra `options` en una tabla y pide elegir una.
 
     Un libro no tiene servidor/calidad/tamaño que mostrar (lectulandia solo
     ofrece un formato por boton, ya resuelto a antupload — ver
     `providers/lectulandia.py`), asi que para `MediaKind.BOOK` la tabla se
     reduce a "#"/"Formato" en vez de reusar las columnas pensadas para
-    pelicula/serie.
+    pelicula/serie. Con una sola opcion no hay nada que elegir: se avisa
+    cual es y se usa directo.
 
     Args:
         options: Opciones de descarga a mostrar.
@@ -98,59 +186,66 @@ def choose_option(options: list[DownloadOption], kind: MediaKind | None = None) 
             usa la tabla con servidor/calidad/tamaño.
 
     Returns:
-        La opcion elegida.
+        La opcion elegida, o None si el usuario presiono Enter para volver.
     """
+    if len(options) == 1:
+        console.print(f"[pista]Única opción disponible: {escape(options[0].label)}[/pista]")
+        return options[0]
+
     if kind == MediaKind.BOOK:
-        table = Table(border_style="cyan", header_style="bold cyan")
-        table.add_column("#", justify="right", style="bold", no_wrap=True)
+        table = Table(border_style="borde", header_style="encabezado")
+        table.add_column("#", justify="right", style="numero", no_wrap=True)
         table.add_column("Formato")
         for i, option in enumerate(options, start=1):
-            table.add_row(str(i), option.label)
+            table.add_row(str(i), escape(option.label))
         console.print(table)
-        return options[_prompt_choice("Elegi un formato", len(options)) - 1]
+        choice = _prompt_choice("Elige un formato", len(options))
+        return None if choice is None else options[choice - 1]
 
-    table = Table(border_style="cyan", header_style="bold cyan")
-    table.add_column("#", justify="right", style="bold", no_wrap=True)
+    table = Table(border_style="borde", header_style="encabezado")
+    table.add_column("#", justify="right", style="numero", no_wrap=True)
     table.add_column("Servidor")
-    table.add_column("Calidad", style="magenta")
-    table.add_column("Tamaño", justify="right", style="green")
+    table.add_column("Calidad", style="secundario")
+    table.add_column("Tamaño", justify="right", style="tamano")
 
     for i, option in enumerate(options, start=1):
         match = _LABEL_RE.match(option.label)
         host = match.group("host") if match else option.label
         quality = (match.group("quality") if match else None) or "-"
         color = _HOST_COLORS.get(host.upper())
-        host_text = f"[{color}]{host}[/{color}]" if color else host
-        table.add_row(str(i), host_text, quality, _format_size(option.size_bytes))
+        host_text = f"[{color}]{escape(host)}[/{color}]" if color else escape(host)
+        table.add_row(str(i), host_text, escape(quality), _format_size(option.size_bytes))
 
     console.print(table)
-    return options[_prompt_choice("Elige una opcion", len(options)) - 1]
+    choice = _prompt_choice("Elige una opción", len(options))
+    return None if choice is None else options[choice - 1]
 
 
-def choose_episode(episodes: list[Media]) -> Media:
+def choose_episode(episodes: list[Media]) -> Media | None:
     """Muestra `episodes` en una tabla y pide elegir uno.
 
     Args:
         episodes: Episodios a mostrar.
 
     Returns:
-        El episodio elegido.
+        El episodio elegido, o None si el usuario presiono Enter para volver.
     """
-    table = Table(title="Episodios", border_style="cyan", header_style="bold cyan")
-    table.add_column("#", justify="right", style="bold", no_wrap=True)
-    table.add_column("Capitulo", style="magenta", no_wrap=True)
+    table = Table(title="Episodios", border_style="borde", header_style="encabezado")
+    table.add_column("#", justify="right", style="numero", no_wrap=True)
+    table.add_column("Capítulo", style="secundario", no_wrap=True)
     table.add_column("Serie")
 
     for i, episode in enumerate(episodes, start=1):
         match = _EPISODE_LABEL_RE.match(episode.title)
         show, code = (match.group("show"), match.group("code")) if match else (episode.title, "-")
-        table.add_row(str(i), code, show)
+        table.add_row(str(i), escape(code), escape(show))
 
     console.print(table)
-    return episodes[_prompt_choice("Elegi un episodio", len(episodes)) - 1]
+    choice = _prompt_choice("Elige un episodio", len(episodes))
+    return None if choice is None else episodes[choice - 1]
 
 
-def choose_author(authors: list[Author]) -> Author:
+def choose_author(authors: list[Author]) -> Author | None:
     """Muestra `authors` en una tabla y pide elegir uno.
 
     Args:
@@ -158,30 +253,31 @@ def choose_author(authors: list[Author]) -> Author:
             `SearchService.search_authors`).
 
     Returns:
-        El autor elegido.
+        El autor elegido, o None si el usuario presiono Enter para volver.
     """
-    table = Table(title="Autores encontrados", border_style="cyan", header_style="bold cyan")
-    table.add_column("#", justify="right", style="bold", no_wrap=True)
-    table.add_column("Autor", style="magenta")
-    table.add_column("Repo", style="dim")
+    table = Table(title="Autores encontrados", border_style="borde", header_style="encabezado")
+    table.add_column("#", justify="right", style="numero", no_wrap=True)
+    table.add_column("Autor", style="secundario")
+    table.add_column("Repo", style="pista")
 
     for i, author in enumerate(authors, start=1):
-        table.add_row(str(i), author.name, author.source)
+        table.add_row(str(i), escape(author.name), escape(author.source))
 
     console.print(table)
-    return authors[_prompt_choice("Elegi un autor", len(authors)) - 1]
+    choice = _prompt_choice("Elige un autor", len(authors))
+    return None if choice is None else authors[choice - 1]
 
 
 _SERIES_MODE_LABELS = {
-    "season_pack": "Una temporada completa (pack ya armado por el repo)",
-    "all_season_packs": "Toda la serie (todas las temporadas, packs completos)",
-    "season_batch": "Todos los episodios de una temporada (uno por uno)",
-    "series_batch": "Toda la serie (todos los episodios, uno por uno)",
+    "season_pack": "Una temporada completa (pack armado por el sitio)",
+    "all_season_packs": "Todas las temporadas (packs completos)",
+    "season_batch": "Todos los episodios de una temporada, uno por uno",
+    "series_batch": "Toda la serie, episodio por episodio",
     "episode": "Un episodio suelto",
 }
 
 
-def choose_series_mode(seasons_with_packs: list[int]) -> str:
+def choose_series_mode(seasons_with_packs: list[int]) -> str | None:
     """Pregunta como descargar una serie.
 
     `season_pack` (el .rar de una temporada ya armado por el repo) solo se
@@ -198,7 +294,8 @@ def choose_series_mode(seasons_with_packs: list[int]) -> str:
 
     Returns:
         Uno de `'season_pack'`, `'all_season_packs'`, `'season_batch'`,
-        `'series_batch'` o `'episode'`.
+        `'series_batch'` o `'episode'`, o None si el usuario presiono Enter
+        para volver.
     """
     modes = []
     if seasons_with_packs:
@@ -207,14 +304,8 @@ def choose_series_mode(seasons_with_packs: list[int]) -> str:
             modes.append("all_season_packs")
     modes += ["season_batch", "series_batch", "episode"]
 
-    table = Table(title="Como queres descargar esta serie?", border_style="cyan", header_style="bold cyan")
-    table.add_column("#", justify="right", style="bold", no_wrap=True)
-    table.add_column("Opcion")
-    for i, mode in enumerate(modes, start=1):
-        table.add_row(str(i), _SERIES_MODE_LABELS[mode])
-
-    console.print(table)
-    return modes[_prompt_choice("Elegi una opcion", len(modes)) - 1]
+    choice = choose_from_list("¿Cómo quieres descargar esta serie?", [_SERIES_MODE_LABELS[mode] for mode in modes])
+    return None if choice is None else modes[choice]
 
 
 def confirm_batch_download(count: int, unit: str = "episodios") -> bool:
@@ -234,14 +325,14 @@ def confirm_batch_download(count: int, unit: str = "episodios") -> bool:
     console.print(
         Panel(
             f"Se van a procesar {count} {unit}, uno por uno.\n"
-            "[dim]Para cada uno se abre el navegador para resolver la verificacion; "
-            "pega los links cuando te los muestre y seguimos solos con el siguiente.[/dim]",
+            "[pista]Para cada uno se abre el navegador: completa la verificación y misflix "
+            "toma los links y sigue solo con el siguiente.[/pista]",
             title="Descarga en lote",
-            border_style="yellow",
+            border_style="borde.aviso",
             expand=False,
         )
     )
-    return typer.confirm("Arrancar?", default=True)
+    return confirm("¿Empezar?", default=True)
 
 
 def option_host(option: DownloadOption) -> str:
@@ -260,41 +351,56 @@ def option_host(option: DownloadOption) -> str:
     return (match.group("host") if match else option.label).upper()
 
 
-def choose_season(seasons: list[int]) -> int:
+def choose_season(seasons: list[int]) -> int | None:
     """Muestra `seasons` en una tabla y pide elegir una.
+
+    Con una sola temporada no hay nada que elegir: se avisa y se usa directo.
 
     Args:
         seasons: Numeros de temporada a mostrar.
 
     Returns:
-        El numero de temporada elegido.
+        El numero de temporada elegido, o None si el usuario presiono Enter
+        para volver.
     """
-    table = Table(title="Temporadas disponibles", border_style="cyan", header_style="bold cyan")
-    table.add_column("#", justify="right", style="bold", no_wrap=True)
-    table.add_column("Temporada", style="magenta")
+    if len(seasons) == 1:
+        console.print(f"[pista]Única temporada disponible: {seasons[0]}[/pista]")
+        return seasons[0]
+
+    table = Table(title="Temporadas disponibles", border_style="borde", header_style="encabezado")
+    table.add_column("#", justify="right", style="numero", no_wrap=True)
+    table.add_column("Temporada", style="secundario")
 
     for i, season in enumerate(seasons, start=1):
         table.add_row(str(i), f"Temporada {season}")
 
     console.print(table)
-    return seasons[_prompt_choice("Elegi una temporada", len(seasons)) - 1]
+    choice = _prompt_choice("Elige una temporada", len(seasons))
+    return None if choice is None else seasons[choice - 1]
 
 
-def _prompt_choice(label: str, count: int) -> int:
+def _prompt_choice(label: str, count: int, back_label: str = "volver") -> int | None:
     """Pide un numero entre 1 y `count`, reintentando hasta que sea valido.
+
+    Enter sin escribir nada sale de la lista (vuelve al paso anterior): antes
+    la unica salida era Ctrl+C, que cortaba el comando entero.
 
     Args:
         label: Texto del prompt.
         count: Cantidad de opciones disponibles.
+        back_label: Que hace Enter, para la pista del prompt (ej. "salir").
 
     Returns:
-        El numero elegido (1-based).
+        El numero elegido (1-based), o None si se presiono Enter.
     """
     while True:
-        raw = console.input(f"[bold cyan]{label} (1-{count}) ›[/bold cyan] ")
-        if raw.strip().isdigit() and 1 <= int(raw.strip()) <= count:
-            return int(raw.strip())
-        console.print(f"[red]Ingresa un numero entre 1 y {count}.[/red]")
+        raw = console.input(f"[pregunta]{label}[/pregunta] [pista](1-{count}, Enter para {back_label})[/pista] › ")
+        raw = raw.strip()
+        if not raw:
+            return None
+        if raw.isdigit() and 1 <= int(raw) <= count:
+            return int(raw)
+        console.print(f"[error]Escribe un número del 1 al {count}, o deja vacío para {back_label}.[/error]")
 
 
 def _format_size(size_bytes: int | None) -> str:
@@ -327,9 +433,11 @@ def confirm_download(media: Media, option: DownloadOption, dest_dir: Path) -> bo
     Returns:
         True si el usuario confirmo.
     """
-    body = f"[bold]{media.title}[/bold] · {option.label}\n[dim]destino: {dest_dir}[/dim]"
-    console.print(Panel(body, title="Confirmar descarga", border_style="cyan", expand=False))
-    return typer.confirm("Confirmar?")
+    body = (
+        f"[bold]{escape(media.title)}[/bold] · {escape(option.label)}\n[pista]Destino: {escape(str(dest_dir))}[/pista]"
+    )
+    console.print(Panel(body, title="Confirmar descarga", border_style="borde", expand=False))
+    return confirm("¿Descargar?")
 
 
 def confirm_open_externally(media: Media, option: DownloadOption) -> bool:
@@ -343,12 +451,12 @@ def confirm_open_externally(media: Media, option: DownloadOption) -> bool:
         True si el usuario confirmo.
     """
     body = (
-        f"[bold]{media.title}[/bold] · {option.label}\n"
-        "[dim]Se abrira en tu navegador para que completes la verificacion y "
-        "consigas los links finales.[/dim]"
+        f"[bold]{escape(media.title)}[/bold] · {escape(option.label)}\n"
+        "[pista]Se abrirá en tu navegador para que completes la verificación; "
+        "los links los toma misflix solo.[/pista]"
     )
-    console.print(Panel(body, title="Abrir en el navegador", border_style="yellow", expand=False))
-    return typer.confirm("Abrir?")
+    console.print(Panel(body, title="Abrir en el navegador", border_style="borde.aviso", expand=False))
+    return confirm("¿Abrir el navegador?")
 
 
 def _read_buffered_line() -> str | None:
@@ -413,7 +521,7 @@ def _collect_raw_paste_lines() -> list[str]:
             # que se lee directo (sin volver a imprimir el prompt) para evitar el
             # amontonamiento de "›" que se ve si se reimprime uno por cada linea.
             buffered = _read_buffered_line() if raw_lines else None
-            line = buffered if buffered is not None else console.input("[green]›[/green] ")
+            line = buffered if buffered is not None else console.input("[exito]›[/exito] ")
             line = _BRACKETED_PASTE_RE.sub("", line).rstrip("\n")
             if not line.strip():
                 break
@@ -425,10 +533,10 @@ def _collect_raw_paste_lines() -> list[str]:
 
 
 _DEFAULT_LINKS_INTRO = (
-    "Volve al navegador, completa la verificacion y copia los links de descarga "
-    "que te muestre (MEGA, MEDIAFIRE, etc.).\n"
-    "[dim]Podes pegar todos juntos, no hace falta uno por uno ni en orden — "
-    "se detectan y ordenan solos por el numero de parte (partN) del archivo.[/dim]"
+    "Vuelve al navegador, completa la verificación y copia los links de descarga "
+    "que te muestre (MEGA, Mediafire, etc.).\n"
+    "[pista]Puedes pegarlos todos juntos y en cualquier orden: se ordenan solos por el "
+    "número de parte (partN) del archivo. Una línea vacía termina; vacía de entrada, cancela.[/pista]"
 )
 
 
@@ -454,7 +562,7 @@ def collect_direct_links(intro: str = _DEFAULT_LINKS_INTRO) -> list[str]:
         parte van al final, en el orden en que se pegaron). Vacio solo si el
         usuario cancelo (primera linea en blanco sin pegar nada).
     """
-    console.print(Panel(intro, title="Pega los links de descarga", border_style="green", expand=False))
+    console.print(Panel(intro, title="Pega los links de descarga", border_style="borde.exito", expand=False))
 
     while True:
         raw_lines = _collect_raw_paste_lines()
@@ -465,7 +573,7 @@ def collect_direct_links(intro: str = _DEFAULT_LINKS_INTRO) -> list[str]:
         if urls:
             break
         console.print(
-            "[yellow]No se detecto ningun link en lo que pegaste — probá de nuevo (dejá vacío para cancelar).[/yellow]"
+            "[aviso]No encontré ningún link en lo que pegaste. Prueba de nuevo (una línea vacía cancela).[/aviso]"
         )
 
     _print_links_table(urls)
@@ -475,7 +583,7 @@ def collect_direct_links(intro: str = _DEFAULT_LINKS_INTRO) -> list[str]:
 _BROWSER_LINKS_INTRO = (
     'Completa la verificación en el navegador (la casilla y "Verify & Continue").\n'
     "Misflix toma los links solo en cuanto aparecen: no hace falta copiarlos.\n"
-    "[dim]Si no los detecta, presiona Enter para pegarlos a mano (o pégalos aquí directamente).[/dim]"
+    "[pista]Si no los detecta, presiona Enter para pegarlos a mano (o pégalos aquí directamente).[/pista]"
 )
 
 
@@ -500,7 +608,7 @@ def wait_for_browser_links(
         presiono Enter sin pegar nada o se agoto el tiempo: ahi corresponde
         pedirlos a mano con `collect_direct_links`.
     """
-    console.print(Panel(_BROWSER_LINKS_INTRO, title="Esperando los links", border_style="green", expand=False))
+    console.print(Panel(_BROWSER_LINKS_INTRO, title="Esperando los links", border_style="borde.exito", expand=False))
     links = _poll_for_links(check, timeout, poll_interval)
     if links:
         _print_links_table(links)
@@ -519,7 +627,7 @@ def _poll_for_links(check: Callable[[], list[str]], timeout: float, poll_interva
         Ver `wait_for_browser_links`.
     """
     deadline = time.monotonic() + timeout
-    with console.status("[cyan]Esperando a que completes la verificación en el navegador...[/cyan]"):
+    with console.status("[info]Esperando a que completes la verificación en el navegador...[/info]"):
         while time.monotonic() < deadline:
             links = check()
             if links:
@@ -528,7 +636,7 @@ def _poll_for_links(check: Callable[[], list[str]], timeout: float, poll_interva
             if line is not None:
                 pasted = [_BRACKETED_PASTE_RE.sub("", raw) for raw in [line, *_drain_buffered_lines()]]
                 return _parse_pasted_links(pasted) or None
-    console.print("[yellow]No se detectaron los links a tiempo.[/yellow]")
+    console.print("[aviso]No se detectaron los links a tiempo.[/aviso]")
     return None
 
 
@@ -569,12 +677,12 @@ def _print_links_table(urls: list[str]) -> None:
     Args:
         urls: Links a mostrar, ya ordenados.
     """
-    table = Table(title="Links detectados", border_style="green", header_style="bold green")
+    table = Table(title="Links detectados", border_style="borde.exito", header_style="encabezado.exito")
     table.add_column("Parte", justify="right")
     table.add_column("Link")
     for url in urls:
         part = part_number(url)
-        table.add_row(str(part) if part else "-", url)
+        table.add_row(str(part) if part else "-", escape(url))
     console.print(table)
 
 
