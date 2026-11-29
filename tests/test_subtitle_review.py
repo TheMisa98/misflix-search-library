@@ -1,13 +1,18 @@
 from __future__ import annotations
 
+import json
 from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
 
+from misflix.core.services import subtitle_service
 from misflix.core.services.subtitle_service import ReviewError, SubtitleReview, SubtitleStatus
+from misflix.core.subtitles.srt import format_srt, parse_srt
+from misflix.core.subtitles.sync import Alignment, ReferenceKind, SyncReport, SyncVerdict
 from misflix.infra.process_lock import exclusive_lock
 from misflix.infra.subtitle_store import SubtitleStore, VideoRecord
+from tests.test_subtitle_service import ENGLISH, OTHER_EPISODE, SPANISH, shifted
 
 
 @pytest.fixture
@@ -116,3 +121,103 @@ def test_nothing_happens_while_a_pass_is_running(setup):
         review.accept(video)
 
     assert path.exists()
+
+
+def with_reference(tmp_path, video: Path, store: SubtitleStore) -> SubtitleReview:
+    """Una revision con la referencia (subtitulo ingles) ya extraida en la cache, como la deja una pasada."""
+    cache = tmp_path / "cache"
+    folder = subtitle_service._reference_folder(cache, video)
+    folder.mkdir(parents=True)
+    stat = video.stat()
+    meta = {"version": subtitle_service._REFERENCE_CACHE_VERSION, "size": stat.st_size, "mtime": stat.st_mtime}
+    (folder / "meta.json").write_text(json.dumps(meta))
+    (folder / "referencia.srt").write_text(format_srt(ENGLISH))
+    return SubtitleReview(store, tmp_path / "respaldo", tmp_path / "subs.lock", cache)
+
+
+def write_uncertain(video: Path, cues) -> Path:
+    path = video.with_name(f"{video.stem}.es.dudoso.srt")
+    path.write_text(format_srt(cues))
+    return path
+
+
+def test_preview_says_a_shifted_subtitle_can_be_adjusted(setup, tmp_path):
+    _, store, video = setup
+    review = with_reference(tmp_path, video, store)
+    write_uncertain(video, shifted(SPANISH, 2.5))
+
+    preview = review.preview(video)
+
+    assert preview.verdict == "corregible" and preview.can_adjust
+    assert preview.offset is not None and abs(preview.offset + 2.5) < 0.6
+    assert "desfasado" in preview.advice and len(preview.lines) == 8
+    assert all(line.reference for line in preview.lines)
+
+
+def test_preview_of_a_subtitle_from_another_video_says_reject(setup, tmp_path):
+    _, store, video = setup
+    review = with_reference(tmp_path, video, store)
+    write_uncertain(video, OTHER_EPISODE)
+
+    preview = review.preview(video)
+
+    assert preview.verdict in ("no_coincide", "dudoso") and not preview.can_adjust
+
+
+def test_preview_without_cached_reference_still_shows_lines(setup):
+    review, _, video = setup
+    write_uncertain(video, SPANISH)
+
+    preview = review.preview(video, samples=3)
+
+    assert preview.verdict is None and len(preview.lines) == 3 and preview.lines[0].reference is None
+    assert "a ojo" in preview.advice
+
+
+def test_adjust_writes_the_aligned_subtitle_and_backs_up_the_original(setup, tmp_path):
+    _, store, video = setup
+    review = with_reference(tmp_path, video, store)
+    uncertain = write_uncertain(video, shifted(SPANISH, 2.5))
+
+    review.adjust(video)
+
+    confirmed = video.with_name(f"{video.stem}.es.srt")
+    record = store.get_video(video)
+    assert not uncertain.exists() and confirmed.exists()
+    assert abs(parse_srt(confirmed.read_text())[5].start - SPANISH[5].start) < 0.6
+    assert record.status == SubtitleStatus.FIXED and record.detail.startswith("ajustado a mano")
+    assert store.actions(video)[0].action == "ajustado"
+
+
+def test_adjust_refuses_without_a_safe_alignment(setup, tmp_path):
+    _, store, video = setup
+    review = with_reference(tmp_path, video, store)
+    write_uncertain(video, OTHER_EPISODE)
+
+    with pytest.raises(ReviewError, match="ajuste seguro"):
+        review.adjust(video)
+
+
+def test_an_empty_uncertain_subtitle_is_flagged_for_rejection(setup):
+    review, _, video = setup
+    path = video.with_name(f"{video.stem}.es.dudoso.srt")
+    path.write_text("\n")
+
+    preview = review.preview(video)
+
+    assert preview.file == path and preview.lines == [] and "vacío" in preview.advice
+
+
+def test_a_senseless_alignment_keeps_the_original_times():
+    report = SyncReport(
+        verdict=SyncVerdict.UNCERTAIN,
+        reference=ReferenceKind.SPEECH,
+        score=0.0,
+        in_sync_fraction=0.0,
+        alignment=Alignment(1.0, tuple(-100_000.0 for _ in SPANISH)),
+        dialogue=tuple(SPANISH),
+    )
+
+    kept = subtitle_service._uncertain_cues(SPANISH, report)
+
+    assert len(kept) == len(SPANISH) and kept[3].start == SPANISH[3].start

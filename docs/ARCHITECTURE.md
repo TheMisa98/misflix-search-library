@@ -693,6 +693,14 @@ copia un respaldo de ese mismo video a su lugar si el original no existe (la pas
 siguiente lo revisa, porque cambiaron sus .srt). Todas toman el candado de las pasadas
 y fallan con `ReviewError` si hay una en curso; solo actúan sobre videos de la base.
 
+`preview` muestra lo necesario para decidir sin abrir el video: el veredicto contra la
+referencia que una pasada ya dejó en la caché (`~/.cache/misflix/subs/referencias/`;
+nunca extrae nada), el desfase típico (mediana de la alineación), un consejo en una frase
+y una muestra de líneas repartidas por el video, cada una con la línea de referencia más
+cercana (±4 s) y si hay voz en ese momento. `adjust` aplica esa alineación cuando el
+veredicto es `corregible`: el resultado queda como `.es.srt`, el original va al respaldo
+y el video queda `corregido`.
+
 ### Sincronía y verificación (`core/subtitles/sync.py`)
 
 Alineación por tramos: cada línea de diálogo recibe un desfase elegido entre
