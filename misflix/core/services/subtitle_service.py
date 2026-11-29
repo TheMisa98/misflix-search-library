@@ -86,6 +86,7 @@ __all__ = [
     "create_subtitle_service",
     "notify",
     "VideoReview",
+    "forget_missing",
     "open_database",
     "open_review",
     "open_store",
@@ -149,6 +150,7 @@ class RunSummary:
         aborted: Motivo si el repo de subtitulos quedo bloqueado (la pasada
             siguio sin descargas).
         busy: True si no se hizo nada porque habia otra pasada en curso.
+        forgotten: Videos olvidados porque ya no estan en la biblioteca.
     """
 
     scanned: int = 0
@@ -156,6 +158,7 @@ class RunSummary:
     by_status: Counter[str] = field(default_factory=Counter)
     aborted: str | None = None
     busy: bool = False
+    forgotten: int = 0
 
 
 @dataclass(frozen=True)
@@ -297,9 +300,16 @@ class SubtitleService:
             if tool not in self._tools:
                 self.log(f"aviso: sin {package} no se detectan doblajes/subtitulos quemados ({tool})")
         videos = scan_library(movies_dir, series_dir)
+        forgotten = 0
+        if path_prefix is None:
+            forgotten = forget_missing(
+                self.store, [movies_dir, series_dir], {v.path for v in videos}, self.backup_dir / self._run_stamp
+            )
+            if forgotten:
+                self.log(f"se olvidaron {forgotten} videos que ya no están en la biblioteca")
         if path_prefix is not None:
             videos = [v for v in videos if v.path == path_prefix or path_prefix in v.path.parents]
-        summary = RunSummary(scanned=len(videos))
+        summary = RunSummary(scanned=len(videos), forgotten=forgotten)
         pending = [video for video in videos if force or self.needs_work(video)]
         pending.sort(key=_mtime, reverse=True)
         for index, video in enumerate(pending, start=1):
@@ -1172,6 +1182,22 @@ class SubtitleReview:
             self.store.log_action(video_path, "restaurado", original, copy, "a mano")
         return f"{original.name} restaurado; se revisa en la próxima pasada"
 
+    def forget_missing(self, movies_dir: Path, series_dir: Path) -> int:
+        """Olvida ya los videos que se borraron de la biblioteca (sin esperar la proxima pasada).
+
+        Args:
+            movies_dir: Carpeta de peliculas.
+            series_dir: Carpeta de series.
+
+        Returns:
+            Cuantos se olvidaron.
+
+        Raises:
+            ReviewError: Si hay una pasada en curso.
+        """
+        with self._lock():
+            return forget_missing(self.store, [movies_dir, series_dir], backup_dir=self.backup_dir)
+
     def _record(self, video_path: Path) -> VideoRecord:
         record = self.store.get_video(video_path)
         if record is None:
@@ -1256,6 +1282,56 @@ def _advice(report: SyncReport | None, offset: float | None) -> str:
     if report.verdict == SyncVerdict.WRONG:
         return "No parece de este video: lo mejor es rechazarlo."
     return "La verificación no es concluyente: compara las líneas con la referencia y decide."
+
+
+def forget_missing(
+    store: SubtitleStore, roots: Sequence[Path], present: set[Path] | None = None, backup_dir: Path | None = None
+) -> int:
+    """Olvida los videos de la base que ya no existen en la biblioteca.
+
+    Si quedaron sus subtitulos en español al lado (`.es.srt`, `.es.dudoso.srt`, por
+    ejemplo si se borro solo el video), van al respaldo: no sirven sin el video, pero
+    no se borran por si acaso.
+
+    Solo mira lo que esta bajo `roots`, y solo si la carpeta existe y tiene algo: con el
+    disco sin montar no se olvida nada (si no, una pasada con el disco desconectado
+    vaciaria la base).
+
+    Args:
+        store: Estado persistente.
+        roots: Carpetas de peliculas y de series.
+        present: Videos que se acaban de encontrar al recorrer la biblioteca (ahorra un
+            `stat` por video); sin ellos, se comprueba cada archivo.
+        backup_dir: Respaldo a donde mover los subtitulos sueltos (sin el, se dejan).
+
+    Returns:
+        Cuantos videos se olvidaron.
+    """
+    mounted = []
+    for root in roots:
+        try:
+            if root.is_dir() and any(root.iterdir()):
+                mounted.append(root)
+        except OSError:
+            continue
+    forgotten = 0
+    for record in store.videos():
+        path = Path(record.path)
+        if not any(path.is_relative_to(root) for root in mounted):
+            continue
+        if (path in present) if present is not None else path.exists():
+            continue
+        if present is not None and path.exists():
+            continue
+        if backup_dir is not None:
+            stamp = backup_dir / f"{datetime.now(UTC):%Y-%m-%d_%H%M%S}_video-borrado"
+            for suffix in (".es.srt", f"{_UNCERTAIN_SUFFIX}.srt"):
+                leftover = path.with_name(f"{path.stem}{suffix}")
+                if leftover.exists():
+                    _move_to_backup(store, stamp, path, leftover, "el video ya no está")
+        store.forget(path)
+        forgotten += 1
+    return forgotten
 
 
 def _reference_folder(cache_dir: Path, video_path: Path) -> Path:

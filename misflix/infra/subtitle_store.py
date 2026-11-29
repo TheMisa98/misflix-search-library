@@ -343,6 +343,19 @@ class SubtitleStore:
         with self.database.transaction() as conn:
             return [_video(row) for row in conn.execute(query + " ORDER BY path", params)]
 
+    def forget(self, path: Path) -> None:
+        """Olvida un video que ya no esta: su estado, su ffprobe y su deteccion de español.
+
+        Los intentos y los cambios se conservan (son historia, y si el video vuelve a
+        aparecer los candidatos ya probados no se repiten).
+
+        Args:
+            path: Video.
+        """
+        with self.database.transaction() as conn:
+            for table in ("videos", "probes", "detections"):
+                conn.execute(f"DELETE FROM {table} WHERE path = ?", (str(path),))
+
     def summary(self) -> dict[str, int]:
         """Cantidad de videos por estado.
 

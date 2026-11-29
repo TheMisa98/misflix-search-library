@@ -522,3 +522,12 @@ atado a los prompts. Copiarlo en el panel lo habría duplicado. Se movió a
 (`DownloadUI`, DIP): la terminal lo implementa con los mismos prompts y barras, la web con
 el estado de su descarga. La terminal se comporta igual salvo un detalle: en un pack de
 temporada cada episodio tiene su propia barra en vez de compartir una.
+
+## 2026-11-29 — Olvidar los videos que se borraron de la biblioteca
+
+La base guardaba para siempre el estado de videos que el usuario ya había borrado (se
+vio con Grimm: seguía en "necesitan atención"). Cada pasada completa olvida los videos
+que ya no están (`forget_missing`): su estado, ffprobe y detección; los intentos y cambios
+quedan como historia. Si la carpeta de películas o de series no existe o está vacía (disco
+sin montar), no se olvida nada de ella: si no, una pasada con el disco desconectado
+vaciaría la base. `SubtitleReview.forget_missing` lo hace a pedido.
