@@ -14,7 +14,8 @@ import json
 import shutil
 import tempfile
 from collections import Counter
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
@@ -66,20 +67,25 @@ from misflix.infra.notify import notify
 from misflix.infra.process_lock import exclusive_lock
 from misflix.infra.spanish_detection import SpanishDetection, SpanishDetector
 from misflix.infra.sql import open_database
-from misflix.infra.subtitle_store import ActionRecord, SubtitleStore, VideoRecord
+from misflix.infra.subtitle_store import ActionRecord, AttemptRecord, SubtitleStore, VideoRecord
 
 # Re-exportados para `cli/` (que no importa `infra/`, ver CLAUDE.md).
 __all__ = [
     "ActionRecord",
+    "AttemptRecord",
     "CloudflareBlockedError",
     "LibraryVideo",
     "RunSummary",
+    "ReviewError",
+    "SubtitleReview",
     "SubtitleService",
     "SubtitleStatus",
     "VideoRecord",
     "create_subtitle_service",
     "notify",
+    "VideoReview",
     "open_database",
+    "open_review",
     "open_store",
 ]
 
@@ -766,11 +772,7 @@ class SubtitleService:
         return target
 
     def _backup(self, video_path: Path, file: Path, reason: str) -> Path:
-        destination = self.backup_dir / self._run_stamp / file.relative_to(file.anchor)
-        destination.parent.mkdir(parents=True, exist_ok=True)
-        shutil.move(file, destination)
-        self.store.log_action(video_path, "respaldado", file, destination, reason)
-        return destination
+        return _move_to_backup(self.store, self.backup_dir / self._run_stamp, video_path, file, reason)
 
 
 def create_subtitle_service(
@@ -819,6 +821,249 @@ def open_store(state_dir: Path, database: Database | None = None) -> SubtitleSto
         La base.
     """
     return SubtitleStore(database or open_database(None, state_dir))
+
+
+class ReviewError(Exception):
+    """No se puede hacer esa revision (el video no esta, no hay dudoso, hay una pasada en curso...)."""
+
+
+@dataclass(frozen=True)
+class VideoReview:
+    """Todo lo que se sabe de los subtitulos de un video, para que el usuario decida.
+
+    Attributes:
+        record: Estado guardado.
+        attempts: Candidatos probados, del mas nuevo al mas viejo.
+        actions: Cambios hechos sobre el video, del mas nuevo al mas viejo.
+        uncertain_file: El `<video>.es.dudoso.srt`, si existe.
+        subtitle_file: El `<video>.es.srt`, si existe.
+        restorable: Respaldos que se pueden devolver a su lugar (la copia existe
+            y el original no).
+    """
+
+    record: VideoRecord
+    attempts: list[AttemptRecord]
+    actions: list[ActionRecord]
+    uncertain_file: Path | None
+    subtitle_file: Path | None
+    restorable: list[ActionRecord]
+
+    @property
+    def can_retry(self) -> bool:
+        """True si el video admite volver a buscarse (no esta resuelto)."""
+        return self.record.status not in {status.value for status in _DONE}
+
+
+class SubtitleReview:
+    """Decisiones a mano sobre los subtitulos de un video: aceptar, rechazar, reintentar, restaurar.
+
+    Cada decision toma el mismo candado que una pasada (`SubtitleService.run`), asi que
+    nunca pisa un .srt que el servicio de fondo este moviendo; si hay una pasada en
+    curso, avisa en vez de esperar. Solo actua sobre videos que ya estan en la base:
+    una ruta cualquiera no sirve.
+    """
+
+    def __init__(self, store: SubtitleStore, backup_dir: Path, lock_path: Path):
+        """Inicializa la revision.
+
+        Args:
+            store: Estado persistente.
+            backup_dir: Donde mover los .srt rechazados o reemplazados.
+            lock_path: Candado de las pasadas.
+        """
+        self.store = store
+        self.backup_dir = backup_dir
+        self.lock_path = lock_path
+
+    def review(self, video_path: Path) -> VideoReview:
+        """El detalle de un video.
+
+        Args:
+            video_path: Video.
+
+        Returns:
+            Estado, intentos, cambios y archivos presentes.
+
+        Raises:
+            ReviewError: Si el video nunca se evaluo.
+        """
+        record = self._record(video_path)
+        uncertain, confirmed = _uncertain_path(video_path), video_path.with_name(f"{video_path.stem}.es.srt")
+        restorable = [
+            action
+            for action in self.store.backups(video_path)
+            if action.file and action.backup and not Path(action.file).exists() and Path(action.backup).exists()
+        ]
+        return VideoReview(
+            record=record,
+            attempts=self.store.attempts(video_path),
+            actions=self.store.actions(video_path),
+            uncertain_file=uncertain if uncertain.exists() else None,
+            subtitle_file=confirmed if confirmed.exists() else None,
+            restorable=restorable,
+        )
+
+    def accept(self, video_path: Path) -> str:
+        """Acepta el subtitulo dudoso: pasa a ser `<video>.es.srt` y el video queda resuelto.
+
+        Si ya habia un `<video>.es.srt`, va al respaldo antes.
+
+        Args:
+            video_path: Video.
+
+        Returns:
+            Que se hizo, en una linea.
+
+        Raises:
+            ReviewError: Si no hay dudoso o hay una pasada en curso.
+        """
+        with self._lock():
+            record = self._record(video_path)
+            uncertain = _uncertain_path(video_path)
+            if not uncertain.exists():
+                raise ReviewError("no hay subtítulo dudoso para aceptar")
+            confirmed = video_path.with_name(f"{video_path.stem}.es.srt")
+            if confirmed.exists():
+                reason = "reemplazado al aceptar el dudoso"
+                _move_to_backup(self.store, self._stamp_dir(), video_path, confirmed, reason)
+            uncertain.rename(confirmed)
+            self.store.log_action(video_path, "aceptado", confirmed, detail=f"a mano (era {uncertain.name})")
+            self.store.put_video(
+                replace(
+                    record,
+                    status=SubtitleStatus.IN_SYNC,
+                    detail="dudoso aceptado a mano",
+                    subtitle_path=str(confirmed),
+                    retry_after=None,
+                    sidecars=_sidecar_signature(video_path),
+                )
+            )
+        return f"{confirmed.name} aceptado"
+
+    def reject(self, video_path: Path) -> str:
+        """Rechaza el subtitulo dudoso: va al respaldo y el video se vuelve a buscar mas adelante.
+
+        El candidato ya figura como probado, asi que la proxima busqueda no lo repite.
+
+        Args:
+            video_path: Video.
+
+        Returns:
+            Que se hizo, en una linea.
+
+        Raises:
+            ReviewError: Si no hay dudoso o hay una pasada en curso.
+        """
+        with self._lock():
+            record = self._record(video_path)
+            uncertain = _uncertain_path(video_path)
+            if not uncertain.exists():
+                raise ReviewError("no hay subtítulo dudoso para rechazar")
+            _move_to_backup(self.store, self._stamp_dir(), video_path, uncertain, "rechazado a mano")
+            retry = datetime.now(UTC) + _RETRY_NOT_FOUND
+            self.store.put_video(
+                replace(
+                    record,
+                    status=SubtitleStatus.NOT_FOUND,
+                    detail=f"dudoso rechazado a mano; se vuelve a buscar desde el {retry:%d/%m}",
+                    subtitle_path=None,
+                    retry_after=retry.isoformat(timespec="seconds"),
+                    sidecars=_sidecar_signature(video_path),
+                )
+            )
+        return f"{uncertain.name} rechazado (quedó en el respaldo)"
+
+    def retry(self, video_path: Path) -> str:
+        """Pide volver a buscar el video en la proxima pasada, sin esperar el plazo de reintento.
+
+        Args:
+            video_path: Video.
+
+        Returns:
+            Que se hizo, en una linea.
+
+        Raises:
+            ReviewError: Si el video ya esta resuelto o hay una pasada en curso.
+        """
+        with self._lock():
+            record = self._record(video_path)
+            if record.status in {status.value for status in _DONE}:
+                raise ReviewError("ese video ya tiene subtítulos: no hay nada que reintentar")
+            self.store.put_video(replace(record, retry_after=None))
+            self.store.log_action(video_path, "reintento", detail="pedido a mano")
+        return "se vuelve a buscar en la próxima pasada"
+
+    def restore(self, video_path: Path, backup: str) -> str:
+        """Devuelve a su lugar un .srt del respaldo (la copia del respaldo se conserva).
+
+        El video se reevalua solo en la proxima pasada, porque cambiaron sus .srt.
+
+        Args:
+            video_path: Video.
+            backup: Ruta del respaldo, tal como figura en sus cambios.
+
+        Returns:
+            Que se hizo, en una linea.
+
+        Raises:
+            ReviewError: Si ese respaldo no es de este video, el original ya existe o
+                hay una pasada en curso.
+        """
+        with self._lock():
+            self._record(video_path)
+            action = next((a for a in self.store.backups(video_path) if a.backup == backup and a.file), None)
+            if action is None or action.file is None:
+                raise ReviewError("ese respaldo no es de este video")
+            original, copy = Path(action.file), Path(backup)
+            if original.exists():
+                raise ReviewError(f"ya existe {original.name}: no se pisa")
+            if not copy.exists():
+                raise ReviewError("la copia del respaldo ya no está")
+            shutil.copy2(copy, original)
+            self.store.log_action(video_path, "restaurado", original, copy, "a mano")
+        return f"{original.name} restaurado; se revisa en la próxima pasada"
+
+    def _record(self, video_path: Path) -> VideoRecord:
+        record = self.store.get_video(video_path)
+        if record is None:
+            raise ReviewError("ese video no está en la base de subtítulos")
+        return record
+
+    def _stamp_dir(self) -> Path:
+        return self.backup_dir / f"{datetime.now(UTC):%Y-%m-%d_%H%M%S}_revision"
+
+    @contextmanager
+    def _lock(self) -> Iterator[None]:
+        with exclusive_lock(self.lock_path) as acquired:
+            if not acquired:
+                raise ReviewError("hay una pasada de subtítulos en curso; prueba en un rato")
+            yield
+
+
+def open_review(state_dir: Path, database: Database | None = None) -> SubtitleReview:
+    """Arma la revision a mano con la base, el respaldo y el candado de siempre.
+
+    Args:
+        state_dir: Carpeta de estado (`~/.local/state/misflix`).
+        database: Base a usar (ver `open_database`).
+
+    Returns:
+        La revision.
+    """
+    return SubtitleReview(open_store(state_dir, database), state_dir / "subs-respaldo", state_dir / "subs.lock")
+
+
+def _move_to_backup(store: SubtitleStore, stamp_dir: Path, video_path: Path, file: Path, reason: str) -> Path:
+    """Mueve `file` al respaldo (con su ruta completa debajo) y lo registra."""
+    destination = stamp_dir / file.relative_to(file.anchor)
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    shutil.move(file, destination)
+    store.log_action(video_path, "respaldado", file, destination, reason)
+    return destination
+
+
+def _uncertain_path(video_path: Path) -> Path:
+    return video_path.with_name(f"{video_path.stem}{_UNCERTAIN_SUFFIX}.srt")
 
 
 def _episodes_to_try(video: LibraryVideo) -> list[int | None]:
