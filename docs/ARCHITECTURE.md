@@ -364,9 +364,16 @@ services, or UI:
   - `browser_launch.py` — opens a URL in the user's real Zen/Firefox binary (never a
     Playwright-controlled one — see above); also used to open the ad-locker link for
     `opens_externally` options.
-  - `mediafire.py` — Mediafire itself isn't Cloudflare-protected; this just scrapes the
-    direct `download*.mediafire.com` link out of `#downloadButton` with plain httpx.
-    Raises `MediaFireResolveError` — a single exception type regardless of *why* it
+  - `mediafire.py` — scrapes the direct `download*.mediafire.com` link out of
+    `#downloadButton`, normally with plain httpx. Mediafire usually isn't behind
+    Cloudflare, but verified live (2026-11-29): after several GB downloaded in a row
+    from the same IP, the file page redirects to `?action=check` and Cloudflare serves
+    a managed challenge there (403 + `cf-mitigated: challenge`) on every retry, while
+    the browser passes it on its own. When that happens, the page is fetched again
+    through `CloudflareHttpClient` for `mediafire.com` (reusing the browser's
+    `cf_clearance`, and opening the browser only if that's stale); the direct
+    `download*` links themselves weren't challenged. Raises `MediaFireResolveError` — a
+    single exception type regardless of *why* it
     failed (page unreachable, or reachable but the button's missing because the file
     was taken down) — so callers only need to handle one case.
   - `antupload.py` — the host Lectulandia's download buttons funnel through (see

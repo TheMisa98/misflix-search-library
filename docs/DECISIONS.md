@@ -341,3 +341,16 @@ variables de entorno reales. `config show` dice qué archivos se leyeron, y `sub
 rechaza una ruta fuera de la biblioteca en vez de no hacer nada en silencio.
 Descartado: grabar las rutas en el binario al instalarlo. Habría que reinstalar para
 cambiar una carpeta.
+
+## 2026-11-29 — Mediafire también puede pedir Cloudflare: reintentar con `CloudflareHttpClient`
+
+Verificado en vivo: después de bajar unos 10 GB seguidos desde la misma IP, la página
+de cada archivo de Mediafire redirige a `?action=check` y Cloudflare responde ahí un
+Managed Challenge (403 con `cf-mitigated: challenge`). El navegador lo pasa solo, pero
+httpx quedaba en 403 en cada reintento, y la descarga en curso fallaba como si los
+links estuvieran caídos. Ahora, si `resolve_direct_url` recibe ese desafío, vuelve a
+pedir la página con el `CloudflareHttpClient` de siempre para `mediafire.com`: reusa
+la `cf_clearance` del navegador y lo abre solo si esa cookie ya no alcanza. Los links
+directos (`download*.mediafire.com`) no estaban desafiados, así que la descarga en sí
+sigue con httpx. Se mantiene httpx como primer intento porque es lo normal y no
+depende del navegador.
