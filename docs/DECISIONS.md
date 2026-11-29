@@ -496,3 +496,12 @@ los .srt, el respaldo), y no se copian en el panel. Toman el mismo candado que l
 pasadas y fallan en vez de esperar: el panel no se puede quedar colgado minutos. Aceptar
 deja el video `ok` (no hace falta un estado nuevo: lo resolvió una persona) y la firma de
 sus .srt al día, para que la pasada siguiente respete la decisión.
+
+## 2026-11-29 — Vista previa de subtítulos con la referencia en caché
+
+Para decidir sobre un dudoso, el usuario quería ver algo que le dijera si confirmarlo o
+ajustarlo. Extraer la referencia de nuevo tarda ~1 minuto por video, así que la vista
+previa usa solo lo que ya dejó una pasada en la caché (validado por tamaño y mtime del
+video); si no hay, muestra las líneas sin comparar. El ajuste reutiliza
+`apply_alignment`, lo mismo que corrige los desfasados en las pasadas, y solo se ofrece
+con veredicto `corregible`.

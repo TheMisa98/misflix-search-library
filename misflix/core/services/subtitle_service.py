@@ -76,7 +76,9 @@ __all__ = [
     "CloudflareBlockedError",
     "LibraryVideo",
     "RunSummary",
+    "PreviewLine",
     "ReviewError",
+    "SubtitlePreview",
     "SubtitleReview",
     "SubtitleService",
     "SubtitleStatus",
@@ -699,7 +701,7 @@ class SubtitleService:
 
     def _reference(self, path: Path, info: MediaInfo, size: int, mtime: float) -> _Reference:
         """Subtitulo de referencia y voz del video, extraidos una sola vez y cacheados."""
-        folder = self.cache_dir / "referencias" / hashlib.sha1(str(path).encode()).hexdigest()[:20]
+        folder = _reference_folder(self.cache_dir, path)
         meta_path = folder / "meta.json"
         expected = {"version": _REFERENCE_CACHE_VERSION, "size": size, "mtime": mtime}
         try:
@@ -731,22 +733,7 @@ class SubtitleService:
                 (folder / "niveles.bin").write_bytes(levels_to_bytes(extracted.levels_db))
             meta_path.write_text(json.dumps(expected))
 
-        subtitles: tuple[Cue, ...] | None = None
-        reference_path = folder / "referencia.srt"
-        duration = info.duration
-        if reference_path.exists():
-            dialogue = dialogue_cues(parse_srt(reference_path.read_text(encoding="utf-8", errors="replace")))
-            minutes = max(duration, dialogue[-1].end if dialogue else 0.0) / 60
-            if dialogue and len(dialogue) >= _MIN_REFERENCE_LINES_PER_MINUTE * minutes:
-                subtitles = tuple(dialogue)
-        levels_path = folder / "niveles.bin"
-        levels = levels_from_bytes(levels_path.read_bytes()) if levels_path.exists() else []
-        speech = tuple(detect_speech(levels)) if levels else None
-        return _Reference(
-            subtitles=subtitles,
-            speech=speech or None,
-            duration=duration or len(levels) * LEVEL_STEP_SECONDS,
-        )
+        return _load_reference(folder, info.duration)
 
     # --- archivos -----------------------------------------------------------
 
@@ -854,6 +841,53 @@ class VideoReview:
         return self.record.status not in {status.value for status in _DONE}
 
 
+@dataclass(frozen=True)
+class PreviewLine:
+    """Una linea del subtitulo, con lo que dice la referencia en ese mismo momento.
+
+    Attributes:
+        at: Segundo del video en que aparece.
+        text: Texto del subtitulo.
+        reference: Linea de la referencia mas cercana (a ±4 s), si hay subtitulo de referencia.
+        speech: Si en ese momento hay voz en el audio (None si no se sabe).
+    """
+
+    at: float
+    text: str
+    reference: str | None
+    speech: bool | None
+
+
+@dataclass(frozen=True)
+class SubtitlePreview:
+    """Una muestra del subtitulo de un video y lo que dice la verificacion, para decidir.
+
+    Attributes:
+        file: El subtitulo mostrado (el dudoso si hay, si no el `.es.srt`), o None.
+        lines: Lineas repartidas a lo largo del video.
+        verdict: Veredicto contra la referencia guardada (`sincronizado`, `corregible`,
+            `dudoso`, `no_coincide`), o None si no hay referencia.
+        reference: Contra que se verifico (`subtitulos` o `audio`).
+        score: Puntaje de la verificacion.
+        offset: Desfase tipico en segundos (mediana), si se pudo alinear.
+        ratio: Factor de escala de tiempos (1.0 si no hace falta).
+        cuts: Cortes de la alineacion (cambios de desfase a lo largo del video).
+        advice: Que conviene hacer, en una frase.
+        can_adjust: True si hay un ajuste de tiempos seguro para aplicar.
+    """
+
+    file: Path | None
+    lines: list[PreviewLine]
+    verdict: str | None
+    reference: str | None
+    score: float | None
+    offset: float | None
+    ratio: float | None
+    cuts: int
+    advice: str
+    can_adjust: bool
+
+
 class SubtitleReview:
     """Decisiones a mano sobre los subtitulos de un video: aceptar, rechazar, reintentar, restaurar.
 
@@ -863,17 +897,126 @@ class SubtitleReview:
     una ruta cualquiera no sirve.
     """
 
-    def __init__(self, store: SubtitleStore, backup_dir: Path, lock_path: Path):
+    def __init__(self, store: SubtitleStore, backup_dir: Path, lock_path: Path, cache_dir: Path | None = None):
         """Inicializa la revision.
 
         Args:
             store: Estado persistente.
             backup_dir: Donde mover los .srt rechazados o reemplazados.
             lock_path: Candado de las pasadas.
+            cache_dir: Cache de subtitulos (`~/.cache/misflix/subs`), donde estan las
+                referencias ya extraidas; sin ella no hay vista previa contra la referencia.
         """
         self.store = store
         self.backup_dir = backup_dir
         self.lock_path = lock_path
+        self.cache_dir = cache_dir
+
+    def preview(self, video_path: Path, samples: int = 8) -> SubtitlePreview:
+        """Una muestra del subtitulo y lo que dice la verificacion contra la referencia guardada.
+
+        No extrae nada del video: usa la referencia que ya dejo en la cache una pasada.
+
+        Args:
+            video_path: Video.
+            samples: Cuantas lineas mostrar.
+
+        Returns:
+            La vista previa.
+
+        Raises:
+            ReviewError: Si el video no esta en la base.
+        """
+        self._record(video_path)
+        file = self._subtitle_file(video_path)
+        if file is None:
+            return _empty_preview("No hay subtítulo en español al lado del video para mostrar.")
+        all_cues = _read_cues(file)
+        cues = dialogue_cues(all_cues) or all_cues
+        reference = self._cached_reference(video_path)
+        report = reference.check(cues) if reference and reference.available else None
+        offsets = sorted(report.alignment.offsets) if report and report.alignment.offsets else []
+        offset = offsets[len(offsets) // 2] if offsets else None
+        lines = [_preview_line(cue, reference) for cue in _spread(cues, samples)]
+        return SubtitlePreview(
+            file=file,
+            lines=lines,
+            verdict=str(report.verdict) if report else None,
+            reference=str(report.reference) if report else None,
+            score=report.score if report else None,
+            offset=offset,
+            ratio=report.alignment.ratio if report else None,
+            cuts=report.alignment.cuts if report else 0,
+            advice=_advice(report, offset),
+            can_adjust=report is not None and report.verdict == SyncVerdict.FIXABLE,
+        )
+
+    def adjust(self, video_path: Path) -> str:
+        """Aplica el ajuste de tiempos que encontro la verificacion y deja el resultado como `.es.srt`.
+
+        El subtitulo original (y el `.es.srt` que hubiera) van al respaldo.
+
+        Args:
+            video_path: Video.
+
+        Returns:
+            Que se hizo, en una linea.
+
+        Raises:
+            ReviewError: Si no hay un ajuste seguro, no hay subtitulo o hay una pasada en curso.
+        """
+        with self._lock():
+            record = self._record(video_path)
+            file = self._subtitle_file(video_path)
+            if file is None:
+                raise ReviewError("no hay subtítulo para ajustar")
+            reference = self._cached_reference(video_path)
+            cues = _read_cues(file)
+            report = reference.check(cues) if reference and reference.available else None
+            if report is None or report.verdict != SyncVerdict.FIXABLE:
+                raise ReviewError("no hay un ajuste seguro: la verificación no encontró cómo alinearlo")
+            fixed = apply_alignment(cues, report)
+            stamp = self._stamp_dir()
+            confirmed = video_path.with_name(f"{video_path.stem}.es.srt")
+            original = _move_to_backup(
+                self.store, stamp, video_path, file, "ajustado a mano: queda la versión corregida"
+            )
+            if confirmed.exists():
+                _move_to_backup(self.store, stamp, video_path, confirmed, "reemplazado al ajustar")
+            _write_srt(confirmed, fixed)
+            self.store.log_action(video_path, "ajustado", confirmed, original, f"a mano ({_describe(report)})")
+            self.store.put_video(
+                replace(
+                    record,
+                    status=SubtitleStatus.FIXED,
+                    detail=f"ajustado a mano ({_describe(report)})",
+                    subtitle_path=str(confirmed),
+                    reference=str(report.reference),
+                    score=report.score,
+                    retry_after=None,
+                    sidecars=_sidecar_signature(video_path),
+                )
+            )
+        return f"{confirmed.name} ajustado y aceptado"
+
+    def _subtitle_file(self, video_path: Path) -> Path | None:
+        uncertain, confirmed = _uncertain_path(video_path), video_path.with_name(f"{video_path.stem}.es.srt")
+        return uncertain if uncertain.exists() else (confirmed if confirmed.exists() else None)
+
+    def _cached_reference(self, video_path: Path) -> _Reference | None:
+        """La referencia que ya extrajo una pasada, si sigue valiendo para este archivo."""
+        if self.cache_dir is None:
+            return None
+        folder = _reference_folder(self.cache_dir, video_path)
+        try:
+            stat = video_path.stat()
+            meta = json.loads((folder / "meta.json").read_text())
+        except OSError, ValueError:
+            return None
+        if meta != {"version": _REFERENCE_CACHE_VERSION, "size": stat.st_size, "mtime": stat.st_mtime}:
+            return None
+        info = self.store.get_probe(video_path, stat.st_size, stat.st_mtime)
+        return _load_reference(folder, info.duration if info else 0.0)
 
     def review(self, video_path: Path) -> VideoReview:
         """El detalle de un video.
@@ -1040,17 +1183,85 @@ class SubtitleReview:
             yield
 
 
-def open_review(state_dir: Path, database: Database | None = None) -> SubtitleReview:
+def open_review(state_dir: Path, database: Database | None = None, cache_dir: Path | None = None) -> SubtitleReview:
     """Arma la revision a mano con la base, el respaldo y el candado de siempre.
 
     Args:
         state_dir: Carpeta de estado (`~/.local/state/misflix`).
         database: Base a usar (ver `open_database`).
+        cache_dir: Cache de misflix (`~/.cache/misflix`), para la vista previa.
 
     Returns:
         La revision.
     """
-    return SubtitleReview(open_store(state_dir, database), state_dir / "subs-respaldo", state_dir / "subs.lock")
+    return SubtitleReview(
+        open_store(state_dir, database),
+        state_dir / "subs-respaldo",
+        state_dir / "subs.lock",
+        cache_dir / "subs" if cache_dir else None,
+    )
+
+
+def _empty_preview(advice: str) -> SubtitlePreview:
+    return SubtitlePreview(None, [], None, None, None, None, None, 0, advice, False)
+
+
+def _spread(cues: Sequence[Cue], count: int) -> list[Cue]:
+    """`count` cues repartidos a lo largo del subtitulo (sin el primer y el ultimo 5%, suelen ser creditos)."""
+    if len(cues) <= count:
+        return list(cues)
+    start, end = len(cues) // 20, len(cues) - len(cues) // 20 - 1
+    step = (end - start) / max(1, count - 1)
+    return [cues[round(start + i * step)] for i in range(count)]
+
+
+def _preview_line(cue: Cue, reference: _Reference | None) -> PreviewLine:
+    near = None
+    if reference and reference.subtitles:
+        best = min(reference.subtitles, key=lambda other: abs(other.start - cue.start))
+        if abs(best.start - cue.start) <= 4.0:
+            near = best.text
+    speech = None
+    if reference and reference.speech is not None:
+        speech = any(start < cue.end and end > cue.start for start, end in reference.speech)
+    return PreviewLine(cue.start, cue.text, near, speech)
+
+
+def _advice(report: SyncReport | None, offset: float | None) -> str:
+    if report is None:
+        return "No hay referencia guardada para comparar: mira las líneas y decide a ojo."
+    if report.verdict == SyncVerdict.IN_SYNC:
+        return "Coincide con el video: puedes aceptarlo tal cual."
+    if report.verdict == SyncVerdict.FIXABLE:
+        shift = f"va desfasado {offset:+.1f} s" if offset else "los tiempos no calzan del todo"
+        return f"Es de este video pero {shift}: conviene ajustarlo antes de aceptarlo."
+    if report.verdict == SyncVerdict.WRONG:
+        return "No parece de este video: lo mejor es rechazarlo."
+    return "La verificación no es concluyente: compara las líneas con la referencia y decide."
+
+
+def _reference_folder(cache_dir: Path, video_path: Path) -> Path:
+    """Carpeta de la cache donde queda la referencia extraida de un video."""
+    return cache_dir / "referencias" / hashlib.sha1(str(video_path).encode()).hexdigest()[:20]
+
+
+def _load_reference(folder: Path, duration: float) -> _Reference:
+    """La referencia ya extraida en `folder` (subtitulo de referencia y niveles de voz)."""
+    subtitles: tuple[Cue, ...] | None = None
+    reference_path = folder / "referencia.srt"
+    if reference_path.exists():
+        dialogue = dialogue_cues(parse_srt(reference_path.read_text(encoding="utf-8", errors="replace")))
+        minutes = max(duration, dialogue[-1].end if dialogue else 0.0) / 60
+        if dialogue and len(dialogue) >= _MIN_REFERENCE_LINES_PER_MINUTE * minutes:
+            subtitles = tuple(dialogue)
+    levels_path = folder / "niveles.bin"
+    levels = levels_from_bytes(levels_path.read_bytes()) if levels_path.exists() else []
+    speech = tuple(detect_speech(levels)) if levels else None
+    return _Reference(
+        subtitles=subtitles,
+        speech=speech or None,
+        duration=duration or len(levels) * LEVEL_STEP_SECONDS,
+    )
 
 
 def _move_to_backup(store: SubtitleStore, stamp_dir: Path, video_path: Path, file: Path, reason: str) -> Path:
