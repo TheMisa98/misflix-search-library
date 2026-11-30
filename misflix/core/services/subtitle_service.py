@@ -89,6 +89,7 @@ __all__ = [
     "notify",
     "VideoReview",
     "forget_missing",
+    "tag_spanish",
     "open_database",
     "open_review",
     "open_store",
@@ -153,6 +154,7 @@ class RunSummary:
             siguio sin descargas).
         busy: True si no se hizo nada porque habia otra pasada en curso.
         forgotten: Videos olvidados porque ya no estan en la biblioteca.
+        tagged: Subtitulos renombrados a `<video>.es.srt` (no decian el idioma).
     """
 
     scanned: int = 0
@@ -161,6 +163,7 @@ class RunSummary:
     aborted: str | None = None
     busy: bool = False
     forgotten: int = 0
+    tagged: int = 0
 
 
 @dataclass(frozen=True)
@@ -311,7 +314,13 @@ class SubtitleService:
                 self.log(f"se olvidaron {forgotten} videos que ya no están en la biblioteca")
         if path_prefix is not None:
             videos = [v for v in videos if v.path == path_prefix or path_prefix in v.path.parents]
-        summary = RunSummary(scanned=len(videos), forgotten=forgotten)
+        scanned = {v.path for v in videos}
+        tagged = sum(
+            1 for record in self.store.videos() if Path(record.path) in scanned and tag_spanish(self.store, record)
+        )
+        if tagged:
+            self.log(f"se renombraron {tagged} subtítulos a .es.srt (no decían el idioma)")
+        summary = RunSummary(scanned=len(videos), forgotten=forgotten, tagged=tagged)
         pending = [video for video in videos if force or self.needs_work(video)]
         pending.sort(key=_mtime, reverse=True)
         for index, video in enumerate(pending, start=1):
@@ -1049,18 +1058,18 @@ class SubtitleReview:
             path = video_path.with_name(f"{video_path.stem}.es.srt" if key == "es" else key.removeprefix("junto:"))
             with self._lock():
                 record = self._record(video_path)
-                self.store.log_action(video_path, "aceptado", path, detail="a mano: se deja tal cual")
-                self.store.put_video(
-                    replace(
-                        record,
-                        status=SubtitleStatus.IN_SYNC,
-                        detail=f"aceptado a mano: {path.name}",
-                        subtitle_path=str(path),
-                        retry_after=None,
-                        sidecars=_sidecar_signature(video_path),
-                    )
+                self.store.log_action(video_path, "aceptado", path, detail="a mano")
+                accepted = replace(
+                    record,
+                    status=SubtitleStatus.IN_SYNC,
+                    detail=f"aceptado a mano: {path.name}",
+                    subtitle_path=str(path),
+                    retry_after=None,
+                    sidecars=_sidecar_signature(video_path),
                 )
-            return f"{path.name} aceptado"
+                self.store.put_video(accepted)
+                renamed = tag_spanish(self.store, accepted)
+            return f"{(renamed or path).name} aceptado"
         cues = drop_credits(self.choice_cues(video_path, key))
         if not cues:
             raise ReviewError("ese subtítulo está vacío")
@@ -1553,6 +1562,42 @@ def forget_missing(
         store.forget(path)
         forgotten += 1
     return forgotten
+
+
+def tag_spanish(store: SubtitleStore, record: VideoRecord) -> Path | None:
+    """Renombra a `<video>.es.srt` el subtitulo en uso de un video resuelto si no dice el idioma.
+
+    Un `<video>.srt` sin idioma en el nombre los reproductores (Jellyfin) lo muestran como
+    "desconocido". Solo se renombra si el video esta resuelto, el contenido es español y no
+    existe ya un `<video>.es.srt` (nunca se pisa). Queda registrado en los cambios.
+
+    Args:
+        store: Estado persistente.
+        record: Estado del video.
+
+    Returns:
+        El archivo renombrado, o None si no habia nada que hacer.
+    """
+    if record.status not in {SubtitleStatus.IN_SYNC, SubtitleStatus.FIXED, SubtitleStatus.DOWNLOADED}:
+        return None
+    video = Path(record.path)
+    current = Path(record.subtitle_path or "")
+    if current.name != f"{video.stem}.srt" or current.parent != video.parent:
+        return None
+    target = video.with_name(f"{video.stem}.es.srt")
+    if target.exists() or not current.exists():
+        return None
+    try:
+        if detect_language(_read_cues(current)) != "es":
+            return None
+    except OSError:
+        return None
+    current.rename(target)
+    store.log_action(
+        video, "etiquetado", target, detail=f"era {current.name}: se agrega .es para que se vea en español"
+    )
+    store.put_video(replace(record, subtitle_path=str(target), sidecars=_sidecar_signature(video)))
+    return target
 
 
 def _reference_folder(cache_dir: Path, video_path: Path) -> Path:

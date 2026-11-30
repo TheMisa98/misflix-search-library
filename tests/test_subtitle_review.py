@@ -317,15 +317,16 @@ def test_a_cached_pack_gives_the_file_of_this_episode_or_the_one_it_was_tried_as
         review.choice_cues(video, "candidato:subdivx:999")
 
 
-def test_using_the_own_subtitle_accepts_it_without_touching_it(tmp_path):
+def test_using_the_own_subtitle_keeps_its_content_and_marks_it_resolved(tmp_path):
     review, store, video, own = episode_setup(tmp_path)
     before = own.read_text()
 
     review.use(video, "junto:Show.S01E02.srt")
 
+    tagged = video.with_name("Show.S01E02.es.srt")
     record = store.get_video(video)
-    assert own.read_text() == before and not video.with_name("Show.S01E02.es.srt").exists()
-    assert record.status == SubtitleStatus.IN_SYNC and record.subtitle_path == str(own)
+    assert tagged.read_text() == before  # mismo archivo, solo cambia el nombre
+    assert record.status == SubtitleStatus.IN_SYNC and record.subtitle_path == str(tagged)
 
 
 def test_using_a_candidate_writes_it_and_backs_up_the_own_one(tmp_path):
@@ -338,3 +339,51 @@ def test_using_a_candidate_writes_it_and_backs_up_the_own_one(tmp_path):
     assert parse_srt(written.read_text())[0].start == SPANISH[0].start + 1.0
     assert Path(store.backups(video)[0].backup).name == "Show.S01E02.srt"
     assert store.get_video(video).detail.startswith("elegido a mano: subdivx #555")
+
+
+def resolved(tmp_path, content, status="ok", name="Peli (2020)"):
+    store = SubtitleStore(tmp_path / "subs.db")
+    video = tmp_path / f"{name}.mkv"
+    video.write_bytes(b"v")
+    sub = tmp_path / f"{name}.srt"
+    sub.write_text(format_srt(content))
+    record = VideoRecord(path=str(video), size=1, mtime=1.0, status=status, subtitle_path=str(sub))
+    store.put_video(record)
+    return store, video, sub, record
+
+
+def test_a_resolved_spanish_subtitle_without_language_gets_es(tmp_path):
+    store, video, sub, record = resolved(tmp_path, SPANISH)
+
+    target = subtitle_service.tag_spanish(store, record)
+
+    assert target == video.with_name("Peli (2020).es.srt") and target.exists() and not sub.exists()
+    assert store.get_video(video).subtitle_path == str(target)
+    assert store.actions(video)[0].action == "etiquetado"
+    assert subtitle_service.tag_spanish(store, store.get_video(video)) is None  # ya esta
+
+
+def test_english_unresolved_or_already_tagged_are_left_alone(tmp_path):
+    store, _, sub, record = resolved(tmp_path, ENGLISH)
+    assert subtitle_service.tag_spanish(store, record) is None and sub.exists()
+
+    store, video, sub, record = (
+        resolved(tmp_path / "b", SPANISH, status="dudoso") if (tmp_path / "b").mkdir() is None else None
+    )
+    assert subtitle_service.tag_spanish(store, record) is None and sub.exists()
+
+    (tmp_path / "c").mkdir()
+    store, video, sub, record = resolved(tmp_path / "c", SPANISH)
+    existing = video.with_name("Peli (2020).es.srt")
+    existing.write_text("otro")
+    assert subtitle_service.tag_spanish(store, record) is None and existing.read_text() == "otro"
+
+
+def test_accepting_the_own_subtitle_renames_it_to_es(tmp_path):
+    review, store, video, own = episode_setup(tmp_path)
+
+    message = review.use(video, "junto:Show.S01E02.srt")
+
+    tagged = video.with_name("Show.S01E02.es.srt")
+    assert tagged.exists() and not own.exists() and "Show.S01E02.es.srt" in message
+    assert store.get_video(video).subtitle_path == str(tagged)

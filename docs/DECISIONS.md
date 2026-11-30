@@ -542,3 +542,12 @@ del video y los candidatos que siguen en la caché de descargas, del mejor punta
 (de un pack se toma el archivo del episodio, o del vecino con el que se probó). `use`
 acepta: lo que ya está al lado se acepta sin tocarlo; un candidato se escribe como
 `.es.srt` y lo anterior en español va al respaldo (nunca dos subtítulos en español).
+
+## 2026-11-29 — Los subtítulos en uso se renombran a `.es.srt`
+
+Un `<video>.srt` sin idioma en el nombre Jellyfin lo muestra como "desconocido". Al
+aceptar a mano el subtítulo que ya estaba, se renombra a `.es.srt`; y cada pasada hace lo
+mismo con los videos resueltos (`ok`, `corregido`, `descargado`) cuyo subtítulo en uso no
+dice el idioma (`tag_spanish`), siempre que el contenido sea español y no exista ya un
+`.es.srt`. Medido antes de activarlo: 339 videos (181 verificados, 138 resincronizados y
+los aceptados a mano); ninguno en otro idioma ni con un `.es.srt` que se pisara.
