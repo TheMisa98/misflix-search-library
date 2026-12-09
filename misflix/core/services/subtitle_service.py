@@ -1032,7 +1032,7 @@ class SubtitleReview:
         """Acepta una de las opciones como el subtitulo del video y lo da por resuelto.
 
         - Lo que ya esta al lado del video (`es` o `junto:...`): se acepta tal cual, sin
-          tocar el archivo.
+          tocar el archivo; el dudoso, si quedaba, va al respaldo.
         - El dudoso: pasa a ser `<video>.es.srt` (ver `accept`).
         - Un candidato de la cache: se escribe como `<video>.es.srt`, y lo que hubiera en
           español al lado (`.es.srt`, el dudoso, otros .srt en español) va al respaldo, para
@@ -1058,6 +1058,11 @@ class SubtitleReview:
             path = video_path.with_name(f"{video_path.stem}.es.srt" if key == "es" else key.removeprefix("junto:"))
             with self._lock():
                 record = self._record(video_path)
+                leftover = _uncertain_path(video_path)
+                if leftover.exists():
+                    # si no, el dudoso queda al lado y el video tiene dos subtitulos en español
+                    reason = f"sobrante al aceptar {path.name}"
+                    _move_to_backup(self.store, self._stamp_dir(), video_path, leftover, reason)
                 self.store.log_action(video_path, "aceptado", path, detail="a mano")
                 accepted = replace(
                     record,

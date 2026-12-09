@@ -551,3 +551,10 @@ mismo con los videos resueltos (`ok`, `corregido`, `descargado`) cuyo subtítulo
 dice el idioma (`tag_spanish`), siempre que el contenido sea español y no exista ya un
 `.es.srt`. Medido antes de activarlo: 339 videos (181 verificados, 138 resincronizados y
 los aceptados a mano); ninguno en otro idioma ni con un `.es.srt` que se pisara.
+
+## 2026-12-09 — Al aceptar un subtítulo que ya estaba al lado, el dudoso sobrante va al respaldo
+
+`SubtitleReview.use` con `es`/`junto:` aceptaba el archivo sin tocar nada más, así que un
+`.es.dudoso.srt` (a veces vacío, de pasadas viejas) quedaba al lado del video y el
+reproductor mostraba dos subtítulos en español. Ahora se mueve al respaldo (recuperable con
+"restaurar"), igual que ya pasaba al elegir un candidato.
