@@ -387,3 +387,14 @@ def test_accepting_the_own_subtitle_renames_it_to_es(tmp_path):
     tagged = video.with_name("Show.S01E02.es.srt")
     assert tagged.exists() and not own.exists() and "Show.S01E02.es.srt" in message
     assert store.get_video(video).subtitle_path == str(tagged)
+
+
+def test_accepting_a_sidecar_moves_the_leftover_uncertain_to_backup(tmp_path):
+    review, store, video, own = episode_setup(tmp_path)
+    leftover = video.with_name("Show.S01E02.es.dudoso.srt")
+    leftover.write_text("\n")
+
+    review.use(video, "junto:Show.S01E02.srt")
+
+    assert not leftover.exists()
+    assert any(a.detail.startswith("sobrante al aceptar") for a in store.backups(video))
