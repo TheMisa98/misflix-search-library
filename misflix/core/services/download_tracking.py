@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import os
 import time
+from copy import copy
 from collections.abc import Callable, Sequence
 from pathlib import Path
 from types import TracebackType
@@ -78,7 +79,7 @@ class DownloadTracker:
         Returns:
             El rastreador nuevo (este no cambia).
         """
-        tracker = DownloadTracker(self.store, self.origin, self._warn, self._clock)
+        tracker = copy(self)
         tracker._parent = parent
         return tracker
 
