@@ -827,6 +827,10 @@ los créditos además se sacan del archivo final.
   descarga sigue sin registrarse: nunca la corta. `cli/download.download_tracker()` es el
   rastreador del proceso; `tests/conftest.py` lo reemplaza por uno que no registra, para
   que ningún test toque la base real.
+  Cada registro guarda también la ficha de lo que se bajó (`media_id`, `cover_url`,
+  `year`, `author`, `synopsis`), para que el historial muestre la portada del repo sin
+  esperar a Jellyfin ni a Calibre. `SeriesDownloader` usa `tracker.within(serie)`: cada
+  episodio o pack queda con la portada, el año y la sinopsis de la serie.
 - **Migración y estado:** `misflix db` (`cli/db.py`, sobre `core/services/storage_service.py`):
   `estado` muestra el motor y las filas por tabla; `migrar` copia todo del SQLite a
   PostgreSQL (se niega si el destino tiene datos, salvo `--reemplazar`) y ajusta los

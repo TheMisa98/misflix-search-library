@@ -558,3 +558,12 @@ los aceptados a mano); ninguno en otro idioma ni con un `.es.srt` que se pisara.
 `.es.dudoso.srt` (a veces vacío, de pasadas viejas) quedaba al lado del video y el
 reproductor mostraba dos subtítulos en español. Ahora se mueve al respaldo (recuperable con
 "restaurar"), igual que ya pasaba al elegir un candidato.
+
+## 2026-12-09 — El registro de descargas guarda la ficha de lo que se bajó
+
+El centro de mando mostraba la portada de una descarga recién cuando Jellyfin (o Calibre)
+detectaba el archivo, aunque al elegirla ya se había visto la del repo. Ahora cada fila de
+`downloads` guarda el id del resultado, la url de su portada, el año, el autor y la
+sinopsis (columnas nuevas, agregadas con `create_schema` a las bases existentes; los
+registros viejos quedan vacíos). En una serie se guarda la ficha de la serie, no la
+captura de cada episodio: así el historial se ve como una colección de carátulas.

@@ -133,3 +133,57 @@ def test_open_without_a_database_or_with_a_broken_one_does_not_register(tmp_path
     assert DownloadTracker.open(None).store is None
     assert DownloadTracker.open(Unreachable(), warn=warnings.append).store is None
     assert "base que no abre" in warnings[0]
+
+
+def test_begin_records_the_media_card(store):
+    media = Media(
+        id="dune",
+        title="Dune",
+        kind=MediaKind.BOOK,
+        source="lectulandia",
+        page_url="",
+        cover_url="https://x/dune.jpg",
+        year=1965,
+        author="Frank Herbert",
+        synopsis="Arrakis.",
+    )
+    job = DownloadTracker(store).begin(media, "EPUB", ["u"], Path("/d"))
+
+    record = store.get(job.id)
+    assert (record.media_id, record.cover_url, record.year, record.author) == (
+        "dune",
+        "https://x/dune.jpg",
+        1965,
+        "Frank Herbert",
+    )
+    assert record.synopsis == "Arrakis."
+
+
+def test_within_a_series_each_episode_gets_the_series_card(store):
+    series = Media(
+        id="series:x",
+        title="Dark",
+        kind=MediaKind.SERIES,
+        source="zona-leros",
+        page_url="",
+        cover_url="https://x/poster.jpg",
+        year=2017,
+        synopsis="Winden.",
+    )
+    episode = Media(
+        id="episode:x-1x01",
+        title="Dark 1x01",
+        kind=MediaKind.SERIES,
+        source="zona-leros",
+        page_url="",
+        cover_url="https://x/captura.jpg",
+    )
+    tracker = DownloadTracker(store, origin="web")
+
+    job = tracker.within(series).begin(episode, "", ["u"], Path("/d"))
+
+    record = store.get(job.id)
+    assert (record.title, record.media_id) == ("Dark 1x01", "episode:x-1x01")
+    assert (record.cover_url, record.year, record.synopsis) == ("https://x/poster.jpg", 2017, "Winden.")
+    assert record.origin == "web"
+    assert tracker.begin(episode, "", ["u"], Path("/d")).id is not None

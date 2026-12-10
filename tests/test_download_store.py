@@ -56,3 +56,49 @@ def test_recent_active_and_counts(store):
     assert [record.id for record in store.recent(statuses=[COMPLETE])] == [first]
     assert store.counts() == {COMPLETE: 1, DOWNLOADING: 1}
     assert store.get(9999) is None
+
+
+def test_start_keeps_the_media_card(store):
+    download_id = store.start(
+        kind="book",
+        title="Dune",
+        source="lectulandia",
+        option_label="EPUB",
+        urls=["u"],
+        destination="/libros",
+        origin="web",
+        pid=None,
+        media_id="dune",
+        cover_url="https://lectulandia.co/dune.jpg",
+        year=1965,
+        author="Frank Herbert",
+        synopsis="Arrakis.",
+    )
+
+    record = store.get(download_id)
+    assert (record.media_id, record.cover_url, record.year) == ("dune", "https://lectulandia.co/dune.jpg", 1965)
+    assert (record.author, record.synopsis) == ("Frank Herbert", "Arrakis.")
+    old = store.get(start(store))
+    assert (old.media_id, old.cover_url, old.year, old.synopsis) == ("", None, None, None)
+
+
+def test_a_table_from_before_gets_the_card_columns(tmp_path):
+    database = SqliteDatabase(tmp_path / "vieja.db")
+    with database.transaction() as conn:
+        conn.execute(
+            "CREATE TABLE downloads (id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT NOT NULL, title TEXT NOT NULL,"
+            " source TEXT NOT NULL, option_label TEXT NOT NULL DEFAULT '', urls TEXT NOT NULL DEFAULT '[]',"
+            " destination TEXT NOT NULL DEFAULT '', final_path TEXT, status TEXT NOT NULL,"
+            " detail TEXT NOT NULL DEFAULT '', part INTEGER NOT NULL DEFAULT 0, parts INTEGER NOT NULL DEFAULT 0,"
+            " bytes_done INTEGER NOT NULL DEFAULT 0, bytes_total INTEGER NOT NULL DEFAULT 0,"
+            " origin TEXT NOT NULL DEFAULT 'cli', pid INTEGER, started_at TEXT NOT NULL, updated_at TEXT NOT NULL,"
+            " finished_at TEXT)"
+        )
+        conn.execute(
+            "INSERT INTO downloads (kind, title, source, status, started_at, updated_at)"
+            " VALUES ('movie', 'Vieja', 'manual', 'completa', 'x', 'x')"
+        )
+
+    store = DownloadStore(database)
+
+    assert [(r.title, r.cover_url, r.media_id) for r in store.recent()] == [("Vieja", None, "")]
