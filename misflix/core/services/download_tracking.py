@@ -13,8 +13,8 @@ from __future__ import annotations
 
 import os
 import time
-from copy import copy
 from collections.abc import Callable, Sequence
+from copy import copy
 from pathlib import Path
 from types import TracebackType
 
