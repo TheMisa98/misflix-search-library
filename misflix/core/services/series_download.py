@@ -121,7 +121,7 @@ class SeriesDownloader:
         self.provider: SeriesProvider = provider
         self.series = series
         self.ui = ui
-        self.tracker = tracker
+        self.tracker = tracker.within(series)
         self.series_dir = series_dir
         self.service = service or DownloadService()
 

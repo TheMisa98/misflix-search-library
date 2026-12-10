@@ -64,6 +64,23 @@ class DownloadTracker:
         self.origin = origin
         self._warn = warn
         self._clock = clock
+        self._parent: Media | None = None
+
+    def within(self, parent: Media) -> DownloadTracker:
+        """Un rastreador igual que registra la ficha de `parent` (una serie) en cada descarga.
+
+        Un episodio o un pack de temporada no tienen portada propia (o tienen una captura):
+        el historial muestra la de la serie, con su año y sinopsis.
+
+        Args:
+            parent: Ficha de la serie.
+
+        Returns:
+            El rastreador nuevo (este no cambia).
+        """
+        tracker = DownloadTracker(self.store, self.origin, self._warn, self._clock)
+        tracker._parent = parent
+        return tracker
 
     @classmethod
     def open(
@@ -99,6 +116,7 @@ class DownloadTracker:
         Returns:
             La descarga registrada, para ir anotando su progreso.
         """
+        about = self._parent or media
         download_id: int | None = None
         if self.store is not None:
             try:
@@ -111,6 +129,11 @@ class DownloadTracker:
                     destination=str(destination),
                     origin=self.origin,
                     pid=os.getpid(),
+                    media_id=media.id,
+                    cover_url=about.cover_url or media.cover_url,
+                    year=about.year or media.year,
+                    author=about.author or media.author,
+                    synopsis=about.synopsis or media.synopsis,
                 )
             except Exception as exc:
                 self._warn(f"No se pudo registrar la descarga en la base: {exc}")

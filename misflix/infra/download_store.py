@@ -50,9 +50,20 @@ INTERRUPTED = "interrumpida"
 CANCELLED = "cancelada"
 ACTIVE_STATUSES = (DOWNLOADING, EXTRACTING)
 
+# Columnas que se agregaron despues: la ficha de lo que se bajo (para mostrar su portada,
+# año y sinopsis sin depender de que Jellyfin o Calibre ya lo hayan detectado).
+_ADDED_COLUMNS = (
+    ("downloads", "media_id", "TEXT NOT NULL DEFAULT ''"),
+    ("downloads", "cover_url", "TEXT"),
+    ("downloads", "year", "INTEGER"),
+    ("downloads", "author", "TEXT"),
+    ("downloads", "synopsis", "TEXT"),
+)
+
 _COLUMNS = (
     "id, kind, title, source, option_label, urls, destination, final_path, status, detail, part, parts,"
-    " bytes_done, bytes_total, origin, pid, started_at, updated_at, finished_at"
+    " bytes_done, bytes_total, origin, pid, started_at, updated_at, finished_at,"
+    " media_id, cover_url, year, author, synopsis"
 )
 _UPDATABLE = frozenset(
     {"status", "detail", "part", "parts", "bytes_done", "bytes_total", "final_path", "finished_at", "urls"}
@@ -84,6 +95,11 @@ class DownloadRecord:
         started_at: Inicio (ISO, UTC).
         updated_at: Ultima actualizacion (ISO, UTC).
         finished_at: Fin (ISO, UTC), o None si sigue en curso.
+        media_id: Id del resultado en su repo ("" en los registros viejos).
+        cover_url: Portada del resultado en su repo, si tenia.
+        year: Año, si se sabia.
+        author: Autor(es), si es un libro.
+        synopsis: Sinopsis, si el repo la daba.
     """
 
     id: int
@@ -105,6 +121,11 @@ class DownloadRecord:
     started_at: str
     updated_at: str
     finished_at: str | None
+    media_id: str = ""
+    cover_url: str | None = None
+    year: int | None = None
+    author: str | None = None
+    synopsis: str | None = None
 
     @property
     def active(self) -> bool:
@@ -126,7 +147,7 @@ class DownloadStore:
             database: Base a usar (ver `infra/sql.py`).
         """
         self.database = database
-        create_schema(database, _SCHEMA)
+        create_schema(database, _SCHEMA, _ADDED_COLUMNS)
 
     def start(
         self,
@@ -138,6 +159,11 @@ class DownloadStore:
         destination: str,
         origin: str,
         pid: int | None,
+        media_id: str = "",
+        cover_url: str | None = None,
+        year: int | None = None,
+        author: str | None = None,
+        synopsis: str | None = None,
     ) -> int:
         """Registra una descarga nueva, en estado `descargando`.
 
@@ -150,6 +176,11 @@ class DownloadStore:
             destination: Carpeta destino.
             origin: Quien la lanza (`cli` o `web`).
             pid: Proceso que la baja.
+            media_id: Id del resultado en su repo.
+            cover_url: Portada del resultado, si tiene.
+            year: Año, si se sabe.
+            author: Autor(es), si es un libro.
+            synopsis: Sinopsis, si el repo la da.
 
         Returns:
             El id de la descarga.
@@ -158,7 +189,8 @@ class DownloadStore:
         with self.database.transaction() as conn:
             row = conn.execute(
                 "INSERT INTO downloads (kind, title, source, option_label, urls, destination, status, origin, pid,"
-                " parts, started_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id",
+                " parts, started_at, updated_at, media_id, cover_url, year, author, synopsis)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id",
                 (
                     kind,
                     title,
@@ -172,6 +204,11 @@ class DownloadStore:
                     len(urls),
                     now,
                     now,
+                    media_id,
+                    cover_url,
+                    year,
+                    author,
+                    synopsis,
                 ),
             ).fetchone()
         if row is None:
@@ -280,6 +317,11 @@ def _record(row: Sequence[object]) -> DownloadRecord:
         started_at=as_text(row[16]),
         updated_at=as_text(row[17]),
         finished_at=as_optional_text(row[18]),
+        media_id=as_text(row[19]),
+        cover_url=as_optional_text(row[20]),
+        year=None if row[21] is None else as_int(row[21]),
+        author=as_optional_text(row[22]),
+        synopsis=as_optional_text(row[23]),
     )
 
 
